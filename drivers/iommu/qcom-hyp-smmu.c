@@ -16,10 +16,13 @@
 #include <lmb.h>
 #include <memalign.h>
 #include <asm/io.h>
+#include <asm/system.h>
 
 #define ARM_SMMU_GR0 0
 #define ARM_SMMU_GR1 1
 
+#define ARM_SMMU_GR0_sCR0 0x0
+#define ARM_SMMU_sCR0_CLIENTPD BIT(0)
 #define ARM_SMMU_GR0_ID0 0x20
 #define ARM_SMMU_ID0_NUMSMRG GENMASK(7, 0) /* Number of stream mapping groups */
 #define ARM_SMMU_GR0_ID1 0x24
@@ -97,6 +100,8 @@ struct qcom_smmu_priv {
 	int num_smr;
 	u32 pgshift;
 	u32 cb_pg_offset;
+	bool is_el2;
+	bool global_bypass;
 };
 
 struct mmu_dev {
@@ -192,18 +197,39 @@ static int alloc_cb(struct qcom_smmu_priv *priv)
 {
 	u32 cbar, type, vmid, val;
 
+	bool used_cb[256] = { false };
+
+	if (priv->is_el2) {
+		for (int s = 0; s < priv->num_smr; s++) {
+			u32 smr = gr0_readl(priv, ARM_SMMU_GR0_SMR(s));
+			if (!(smr & ARM_SMMU_SMR_VALID))
+				continue;
+			u32 s2cr = gr0_readl(priv, ARM_SMMU_GR0_S2CR(s));
+			if (FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr) == S2CR_TYPE_TRANS) {
+				u32 c = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+				if (c < ARRAY_SIZE(used_cb))
+					used_cb[c] = true;
+			}
+		}
+	}
+
 	for (int i = 0; i < priv->num_cb; i++) {
 		cbar = gr1_readl(priv, ARM_SMMU_GR1_CBAR(i));
 		type = FIELD_GET(ARM_SMMU_CBAR_TYPE, cbar);
 		vmid = FIELD_GET(ARM_SMMU_CBAR_VMID, cbar);
 
-		/* Check that the context bank is available. We haven't reset the SMMU so
-		 * we just make a best guess.
-		 */
-		if (type != CBAR_TYPE_S2_TRANS &&
-		    (type != CBAR_TYPE_S1_TRANS_S2_BYPASS ||
-		     vmid != VMID_UNUSED))
-			continue;
+		if (priv->is_el2) {
+			if (i < ARRAY_SIZE(used_cb) && used_cb[i])
+				continue;
+		} else {
+			/* Check that the context bank is available. We haven't reset the SMMU so
+			 * we just make a best guess.
+			 */
+			if (type != CBAR_TYPE_S2_TRANS &&
+			    (type != CBAR_TYPE_S1_TRANS_S2_BYPASS ||
+			     vmid != VMID_UNUSED))
+				continue;
+		}
 
 		debug("%s: Found free context bank %d (cbar %#x)\n",
 		      priv->dev->name, i, cbar);
@@ -213,6 +239,10 @@ static int alloc_cb(struct qcom_smmu_priv *priv)
 		cbar |= FIELD_PREP(ARM_SMMU_CBAR_TYPE, type) |
 			FIELD_PREP(ARM_SMMU_CBAR_VMID, vmid);
 		gr1_writel(priv, ARM_SMMU_GR1_CBAR(i), cbar);
+		mb();
+		if (priv->is_el2 &&
+		    FIELD_GET(ARM_SMMU_CBAR_TYPE, gr1_readl(priv, ARM_SMMU_GR1_CBAR(i))) != type)
+			continue;
 
 		val = IS_ENABLED(CONFIG_ARM64) == 1 ? ARM_SMMU_CBA2R_VA64 : 0;
 		gr1_setbits(priv, ARM_SMMU_GR1_CBA2R(i), val);
@@ -290,6 +320,9 @@ static int qcom_smmu_connect(struct udevice *dev)
 	if (WARN_ON(!priv))
 		return -EINVAL;
 
+	if (priv->global_bypass)
+		return 0;
+
 	mdev = alloc_dev(dev);
 	if (IS_ERR(mdev) && PTR_ERR(mdev) != -EEXIST) {
 		printf("%s: %s Couldn't create mmu context\n", __func__,
@@ -303,6 +336,27 @@ static int qcom_smmu_connect(struct udevice *dev)
 		debug("Found existing context bank for %s, skipping init\n",
 		      dev->name);
 		return 0;
+	}
+
+	if (priv->is_el2) {
+		for (int i = 0; i < priv->num_smr; i++) {
+			if (gr0_readl(priv, ARM_SMMU_GR0_SMR(i)) & ARM_SMMU_SMR_VALID)
+				continue;
+			gr0_writel(priv, ARM_SMMU_GR0_SMR(i), mdev->sid | ARM_SMMU_SMR_VALID);
+			gr0_writel(priv, ARM_SMMU_GR0_S2CR(i),
+				   FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_BYPASS));
+			mb();
+			if (FIELD_GET(ARM_SMMU_S2CR_TYPE, gr0_readl(priv, ARM_SMMU_GR0_S2CR(i))) ==
+			    S2CR_TYPE_BYPASS) {
+				mdev->smr = i;
+				debug("%s: EL2 bypass SID %#x at SMR %d\n", dev->name, mdev->sid, i);
+				return 0;
+			}
+			/* Hardware rejected BYPASS -> clear SMR and fall back to identity CB */
+			gr0_writel(priv, ARM_SMMU_GR0_SMR(i), 0);
+			mb();
+			break;
+		}
 	}
 
 	ret = alloc_cb(priv);
@@ -370,6 +424,13 @@ static int qcom_smmu_probe(struct udevice *dev)
 	priv->pgshift = FIELD_GET(ARM_SMMU_ID1_PAGESIZE, val) ? 16 : 12;
 	priv->cb_pg_offset = 1
 			     << (FIELD_GET(ARM_SMMU_ID1_NUMPAGENDXB, val) + 1);
+
+	val = gr0_readl(priv, ARM_SMMU_GR0_sCR0);
+	priv->is_el2 = (current_el() == 2);
+	priv->global_bypass = priv->is_el2 && !!(val & ARM_SMMU_sCR0_CLIENTPD);
+	printf("qcom_smmu: EL%u sCR0=%#x smr=%d cb=%d%s\n",
+	       current_el(), val, priv->num_smr, priv->num_cb,
+	       priv->global_bypass ? " (bypass)" : "");
 
 	dump_boot_mappings(priv);
 
