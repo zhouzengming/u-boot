@@ -7,6 +7,11 @@
 #define pr_fmt(fmt) "GENI-SE: " fmt
 
 #include <blk.h>
+#include <cpu_func.h>
+#include <malloc.h>
+#include <asm/system.h>
+#include <linux/arm-smccc.h>
+#include <linux/sizes.h>
 #include <part.h>
 #include <dm/device.h>
 #include <dm/read.h>
@@ -503,7 +508,8 @@ static int find_qupfw_part(struct udevice **blk_dev, struct disk_partition *part
 			ret = part_get_info(desc, partnum, part_info);
 			if (ret)
 				break;
-			if (!strcmp(part_info->type_guid, QUPFW_PART_TYPE_GUID))
+			if (!strcasecmp(part_info->type_guid, QUPFW_PART_TYPE_GUID) ||
+			    !strcmp(part_info->name, "qupfw_a"))
 				return 0;
 		}
 	}
@@ -558,9 +564,221 @@ static int probe_children_load_firmware(struct udevice *dev)
  * Load firmware for QCOM GENI peripherals from the dedicated partition on storage and bind/probe
  * all the peripheral devices that need firmware to be loaded.
  */
+#define QUPV3_PAS_ID			19UL
+#define QCOM_SCM_PAS_INIT_IMAGE_FN	0x42000201UL
+#define QCOM_SCM_PAS_MEM_SETUP_FN	0x42000202UL
+#define QCOM_SCM_PAS_AUTH_RESET_FN	0x42000205UL
+#define QCOM_SCM_PAS_SHUTDOWN_FN	0x42000206UL
+#define QCOM_SCM_WAITQ_RESUME_FN	0x42002402UL
+#define QCOM_SCM_SHM_BRIDGE_CREATE_FN	0x42000c1eUL
+#define QCOM_SCM_SHM_BRIDGE_DELETE_FN	0x42000c1dUL
+
+static long qcom_scm_pas_call(ulong fn_id, ulong arginfo, ulong a0, ulong a1,
+			      ulong a2, ulong a3, ulong *ret1)
+{
+	int busy_retries = 0;
+
+retry_busy:
+	{
+		register ulong x0 asm("x0") = fn_id;
+		register ulong x1 asm("x1") = arginfo;
+		register ulong x2 asm("x2") = a0;
+		register ulong x3 asm("x3") = a1;
+		register ulong x4 asm("x4") = a2;
+		register ulong x5 asm("x5") = a3;
+		register ulong x6 asm("x6") = 0;
+
+		do {
+			asm volatile("smc #0\n"
+				     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+				       "+r"(x4), "+r"(x5), "+r"(x6)
+				     :
+				     : "x7", "x8", "x9", "x10", "x11", "x12",
+				       "x13", "x14", "x15", "x16", "x17", "memory");
+			if ((long)(int)x0 == 1) {
+				/* QCOM_SCM_INTERRUPTED: resume with x0=1 and preserved x6 */
+				continue;
+			} else if ((long)(int)x0 == 2) {
+				/* QCOM_SCM_WAITQ_SLEEP: brief poll delay then WAITQ_RESUME(smc_call_ctx=x2) */
+				ulong smc_ctx = x2;
+				udelay(200);
+				x0 = QCOM_SCM_WAITQ_RESUME_FN;
+				x1 = 0x1UL;
+				x2 = smc_ctx;
+				x3 = 0;
+				x4 = 0;
+				x5 = 0;
+				x6 = 0;
+				continue;
+			}
+			break;
+		} while (1);
+
+		if ((long)(int)x0 == -12 && busy_retries++ < 20) {
+			mdelay(30);
+			goto retry_busy;
+		}
+
+		if (ret1)
+			*ret1 = x1;
+		return (long)(int)x0;
+	}
+}
+
+static int qcom_qupfw_pas_load(void)
+{
+	struct udevice *blk_dev;
+	struct disk_partition part_info;
+	Elf32_Ehdr *ehdr;
+	Elf32_Phdr *phdrs;
+	const Elf32_Phdr *hash_phdr = NULL;
+	u32 first_load_off = 0;
+	bool found_load = false;
+	size_t fw_size, fw_alloc_sz, mdt_sz, mdt_alloc_sz;
+	void *raw_buf = NULL, *mdt_buf = NULL;
+	ulong mdt_bridge = 0, seg_bridge = 0;
+	bool bridged_mdt = false, bridged_seg = false;
+	long scm_ret;
+	int i, ret;
+
+	ret = find_qupfw_part(&blk_dev, &part_info);
+	if (ret)
+		return ret;
+
+	fw_size = part_info.size * part_info.blksz;
+	if (!fw_size || fw_size > MAX_FW_BUF_SIZE)
+		return -EINVAL;
+
+	fw_alloc_sz = ALIGN(fw_size, SZ_4K);
+	raw_buf = memalign(SZ_4K, fw_alloc_sz);
+	if (!raw_buf)
+		return -ENOMEM;
+	memset(raw_buf, 0, fw_alloc_sz);
+
+	if (blk_read(blk_dev, part_info.start, part_info.size, raw_buf) < 0) {
+		free(raw_buf);
+		return -EIO;
+	}
+
+	ehdr = (Elf32_Ehdr *)raw_buf;
+	if (!IS_ELF(*ehdr) || ehdr->e_ident[EI_CLASS] != ELFCLASS32 ||
+	    ehdr->e_phnum < 2 ||
+	    ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf32_Phdr) > fw_size) {
+		free(raw_buf);
+		return -EINVAL;
+	}
+
+	phdrs = (Elf32_Phdr *)((u8 *)raw_buf + ehdr->e_phoff);
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		u32 seg_type = (phdrs[i].p_flags >> 24) & 0x7;
+		if (seg_type == 0x2 && phdrs[i].p_filesz > 0)
+			hash_phdr = &phdrs[i];
+		else if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_filesz > 0 &&
+			 !found_load) {
+			first_load_off = phdrs[i].p_offset;
+			found_load = true;
+		}
+	}
+
+	if (!hash_phdr || !found_load || (first_load_off & (SZ_4K - 1)) ||
+	    hash_phdr->p_offset + hash_phdr->p_filesz > fw_size ||
+	    first_load_off >= fw_alloc_sz) {
+		free(raw_buf);
+		return -EINVAL;
+	}
+
+	mdt_sz = sizeof(Elf32_Ehdr) + ehdr->e_phnum * sizeof(Elf32_Phdr) +
+		 hash_phdr->p_filesz;
+	mdt_alloc_sz = ALIGN(mdt_sz, SZ_4K);
+	mdt_buf = memalign(SZ_4K, mdt_alloc_sz);
+	if (!mdt_buf) {
+		free(raw_buf);
+		return -ENOMEM;
+	}
+	memset(mdt_buf, 0, mdt_alloc_sz);
+	memcpy(mdt_buf, ehdr, sizeof(Elf32_Ehdr));
+	memcpy((u8 *)mdt_buf + sizeof(Elf32_Ehdr), phdrs,
+	       ehdr->e_phnum * sizeof(Elf32_Phdr));
+	memcpy((u8 *)mdt_buf + sizeof(Elf32_Ehdr) +
+	       ehdr->e_phnum * sizeof(Elf32_Phdr),
+	       (u8 *)raw_buf + hash_phdr->p_offset, hash_phdr->p_filesz);
+
+	flush_dcache_range((ulong)mdt_buf, (ulong)mdt_buf + mdt_alloc_sz);
+	flush_dcache_range((ulong)raw_buf, (ulong)raw_buf + fw_alloc_sz);
+
+	/* arginfo 0x82 = 2 args: VAL (pas_id), RW (mdata_phys) */
+	scm_ret = qcom_scm_pas_call(QCOM_SCM_PAS_INIT_IMAGE_FN, 0x82UL,
+				    QUPV3_PAS_ID, (ulong)mdt_buf, 0, 0, NULL);
+	if (scm_ret && current_el() == 2) {
+		if (!qcom_scm_pas_call(QCOM_SCM_SHM_BRIDGE_CREATE_FN, 0x4UL,
+				       (ulong)mdt_buf | 0x3UL,
+				       (ulong)mdt_buf | 0x3UL,
+				       mdt_alloc_sz | (1UL << 9), 0x3UL,
+				       &mdt_bridge)) {
+			bridged_mdt = true;
+			scm_ret = qcom_scm_pas_call(QCOM_SCM_PAS_INIT_IMAGE_FN,
+						    0x82UL, QUPV3_PAS_ID,
+						    (ulong)mdt_buf, 0, 0, NULL);
+		}
+	}
+	if (scm_ret) {
+		pr_err("PAS_INIT_IMAGE(19) failed: %ld\n", scm_ret);
+		ret = -EIO;
+		goto out;
+	}
+
+	scm_ret = qcom_scm_pas_call(QCOM_SCM_PAS_MEM_SETUP_FN, 0x3UL,
+				    QUPV3_PAS_ID,
+				    (ulong)raw_buf + first_load_off,
+				    fw_alloc_sz - first_load_off, 0, NULL);
+	if (scm_ret) {
+		pr_err("PAS_MEM_SETUP(19) failed: %ld\n", scm_ret);
+		ret = -EIO;
+		goto out;
+	}
+
+	if (bridged_mdt) {
+		if (!qcom_scm_pas_call(QCOM_SCM_SHM_BRIDGE_CREATE_FN, 0x4UL,
+				       ((ulong)raw_buf + first_load_off) | 0x3UL,
+				       ((ulong)raw_buf + first_load_off) | 0x3UL,
+				       (fw_alloc_sz - first_load_off) | (1UL << 9),
+				       0x3UL, &seg_bridge))
+			bridged_seg = true;
+	}
+
+	scm_ret = qcom_scm_pas_call(QCOM_SCM_PAS_AUTH_RESET_FN, 0x1UL,
+				    QUPV3_PAS_ID, 0, 0, 0, NULL);
+	if (scm_ret) {
+		pr_err("PAS_AUTH_AND_RESET(19) failed: %ld\n", scm_ret);
+		ret = -EIO;
+		goto out;
+	}
+
+	scm_ret = qcom_scm_pas_call(QCOM_SCM_PAS_SHUTDOWN_FN, 0x1UL,
+				    QUPV3_PAS_ID, 0, 0, 0, NULL);
+	if (scm_ret)
+		pr_warn("PAS_SHUTDOWN(19) returned: %ld\n", scm_ret);
+
+	printf("GENI-SE: Loaded QUPv3 firmware via TZ PAS 19\n");
+	ret = 0;
+
+out:
+	if (bridged_seg)
+		qcom_scm_pas_call(QCOM_SCM_SHM_BRIDGE_DELETE_FN, 0x1UL,
+				  seg_bridge, 0, 0, 0, NULL);
+	if (bridged_mdt)
+		qcom_scm_pas_call(QCOM_SCM_SHM_BRIDGE_DELETE_FN, 0x1UL,
+				  mdt_bridge, 0, 0, 0, NULL);
+	free(mdt_buf);
+	free(raw_buf);
+	return ret;
+}
+
 static int qcom_geni_fw_initialise(void)
 {
 	debug("Loading firmware for QCOM GENI SE\n");
+	if (current_el() == 1 && !qcom_qupfw_pas_load())
+		return 0;
 	struct udevice *geni_wrapper, *blk_dev;
 	struct disk_partition part_info;
 	int ret;
