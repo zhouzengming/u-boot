@@ -272,9 +272,12 @@ void __efi_runtime EFIAPI efi_reset_system(enum efi_reset_type reset_type,
 					   unsigned long data_size,
 					   void *reset_data)
 {
-	if (reset_type == EFI_RESET_COLD ||
-	    reset_type == EFI_RESET_WARM ||
-	    reset_type == EFI_RESET_PLATFORM_SPECIFIC) {
+	if (IS_ENABLED(CONFIG_ARCH_SNAPDRAGON) && reset_type == EFI_RESET_WARM) {
+		invoke_psci_fn(0xc4000012UL, 0x80000000UL, 0, 0);
+		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
+	} else if (reset_type == EFI_RESET_COLD ||
+		   reset_type == EFI_RESET_WARM ||
+		   reset_type == EFI_RESET_PLATFORM_SPECIFIC) {
 		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
 	} else if (reset_type == EFI_RESET_SHUTDOWN) {
 		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_OFF, 0, 0, 0);

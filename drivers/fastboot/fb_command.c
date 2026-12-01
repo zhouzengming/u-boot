@@ -4,6 +4,7 @@
  */
 
 #include <command.h>
+#include <env.h>
 #include <console.h>
 #include <env.h>
 #include <fastboot.h>
@@ -142,6 +143,12 @@ int fastboot_handle_command(char *cmd_string, char *response)
 {
 	int i;
 	char *cmd_parameter;
+
+	if (IS_ENABLED(CONFIG_ARCH_SNAPDRAGON) && !strcmp(cmd_string, "oem edl")) {
+		env_set("qcom_edl_next", "1");
+		fastboot_okay(NULL, response);
+		return FASTBOOT_COMMAND_REBOOT;
+	}
 
 	cmd_parameter = cmd_string;
 	strsep(&cmd_parameter, ":");

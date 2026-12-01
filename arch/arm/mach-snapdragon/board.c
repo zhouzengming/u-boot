@@ -10,8 +10,12 @@
 #define LOG_CATEGORY LOGC_BOARD
 #define pr_fmt(fmt) "QCOM: " fmt
 
+#include <asm/io.h>
 #include <asm/psci.h>
 #include <blk.h>
+#include <command.h>
+#include <dm.h>
+#include <generic-phy.h>
 #include <dm/ofnode.h>
 #include <env.h>
 #include <fdtdec.h>
@@ -104,8 +108,13 @@ int board_fdt_blob_setup(void **fdtp)
 	int ret = -ENODATA;
 
 	internal_fdt = (struct fdt_header *)*fdtp;
-	external_fdt = (struct fdt_header *)get_prev_bl_fdt_addr();
-	external_valid = external_fdt && !fdt_check_header(external_fdt);
+	if (IS_ENABLED(CONFIG_QCOM_GENERATE_MBN)) {
+		external_fdt = NULL;
+		external_valid = false;
+	} else {
+		external_fdt = (struct fdt_header *)get_prev_bl_fdt_addr();
+		external_valid = external_fdt && !fdt_check_header(external_fdt);
+	}
 	internal_valid = !fdt_check_header(internal_fdt);
 
 	/*
@@ -116,19 +125,14 @@ int board_fdt_blob_setup(void **fdtp)
 		panic("Internal FDT is invalid and no external FDT was provided! (fdt=%#llx)\n",
 		      (phys_addr_t)external_fdt);
 
-	/* Prefer memory information from internal DT if it's present */
-	if (internal_valid)
-		ret = qcom_parse_memory(internal_fdt, true);
-
-	if (ret < 0 && external_valid) {
-		/* No internal FDT or it lacks a proper /memory node.
-		 * The previous bootloader handed us something, let's try that.
-		 */
-		if (internal_valid)
-			debug("No memory info in internal FDT, falling back to external\n");
-
+	/* When chainloaded from ABL, external_fdt holds the exact Gunyah/TZ-filtered
+	 * HLOS memory banks; otherwise use internal DT / SMEM.
+	 */
+	if (external_valid)
 		ret = qcom_parse_memory(external_fdt, false);
-	}
+
+	if (ret < 0 && internal_valid)
+		ret = qcom_parse_memory(internal_fdt, current_el() == 2);
 
 	if (ret < 0)
 		panic("No valid memory ranges found!\n");
@@ -509,3 +513,33 @@ int board_fix_fdt(void *rw_fdt_blob)
 
 	return 0;
 }
+
+static int do_qcom_edl(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+{
+	struct arm_smccc_res res;
+
+	printf("Entering Qualcomm 9008 EDL mode...\n");
+	if (current_el() == 1) {
+		/* QCOM_SCM_SVC_IO (0x05) / IO_WRITE (0x02): TCSR_BOOT_MISC_DETECT = 0x1 */
+		arm_smccc_smc(0x42000502UL, 0x02UL, 0x01fd9000UL, 0x1UL, 0, 0, 0, 0, &res);
+		dsb();
+	}
+
+	if (IS_ENABLED(CONFIG_PHY_QCOM_EUSB2_REPEATER)) {
+		struct udevice *rdev;
+
+		if (!uclass_get_device_by_name(UCLASS_PHY, "eusb2-repeater@fd00", &rdev)) {
+			struct phy rphy = { .dev = rdev, .id = 0 };
+
+			generic_phy_power_on(&rphy);
+		}
+	}
+
+	/* Qualcomm PSCI 1.1 vendor SYSTEM_RESET2 mode-edl (reset_type=0x80000000, cookie=0x1) */
+	arm_smccc_smc(0xc4000012UL, 0x80000000UL, 0x1UL, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(0x84000009UL, 0, 0, 0, 0, 0, 0, 0, &res);
+	return 0;
+}
+
+U_BOOT_CMD(qcom_edl, 1, 0, do_qcom_edl,
+	   "Reboot Qualcomm SoC into 9008 Emergency Download (EDL) mode", "");

@@ -121,7 +121,11 @@ static int fdt_cmp_res(const void *v1, const void *v2)
 {
 	const struct mem_resource_attrs *res1 = v1, *res2 = v2;
 
-	return res1->start - res2->start;
+	if (res1->start < res2->start)
+		return -1;
+	if (res1->start > res2->start)
+		return 1;
+	return 0;
 }
 
 #define N_RESERVED_REGIONS 256
@@ -177,8 +181,8 @@ static void configure_reserved_memory(void)
 			/* Qualcomm devices use #address/size-cells = <2>. Reserved regions
 			 * are within the 32-bit space, so the low cells hold addr/size.
 			 */
-			rstart = fdt32_to_cpu(ptr[1]);
-			rend = rstart + fdt32_to_cpu(ptr[3]);
+			rstart = ((u64)fdt32_to_cpu(ptr[0]) << 32) | fdt32_to_cpu(ptr[1]);
+			rend = rstart + (((u64)fdt32_to_cpu(ptr[2]) << 32) | fdt32_to_cpu(ptr[3]));
 
 			/* The MMU works at page (4K) granularity: mmu_change_region_attr_nobreak()
 			 * cannot map a sub-page region and would spin forever on one.
@@ -272,6 +276,8 @@ void enable_caches(void)
 	 * reserved regions as inacessible (PTE_TYPE_FAULT)
 	 */
 	if (qcom_memmap_source == QCOM_MEMMAP_SOURCE_SMEM ||
+	    qcom_memmap_source == QCOM_MEMMAP_SOURCE_EXTERNAL_FDT ||
+	    qcom_memmap_source == QCOM_MEMMAP_SOURCE_INTERNAL_FDT ||
 	    fdt_node_check_compatible(gd->fdt_blob, 0, "qcom,qcs404") == 0) {
 		carveout_start = get_timer(0);
 		/* Takes ~20-50ms on SDM845 */

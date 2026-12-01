@@ -10,6 +10,8 @@
  * Rob Herring <robh@kernel.org>
  */
 #include <command.h>
+#include <env.h>
+#include <linux/delay.h>
 #include <config.h>
 #include <env.h>
 #include <errno.h>
@@ -422,6 +424,11 @@ static int fastboot_tx_write_str(const char *buffer)
 static void compl_do_reset(struct usb_ep *ep, struct usb_request *req)
 {
 	g_dnl_unregister();
+	if (IS_ENABLED(CONFIG_ARCH_SNAPDRAGON) && env_get_yesno("qcom_edl_next") == 1) {
+		mdelay(20);
+		env_set("qcom_edl_next", NULL);
+		run_command("qcom_edl", 0);
+	}
 	do_reset(NULL, 0, 0, NULL);
 }
 
