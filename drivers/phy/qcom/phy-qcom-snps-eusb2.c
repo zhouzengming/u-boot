@@ -126,6 +126,8 @@ struct qcom_snps_eusb2_phy_priv {
 	void __iomem *base;
 	struct clk *ref_clk;
 	struct reset_ctl_bulk resets;
+	struct phy repeater;
+	bool has_repeater;
 };
 
 static void qcom_snps_eusb2_hsphy_write_mask(void __iomem *base, u32 offset,
@@ -295,7 +297,8 @@ static int qcom_snps_eusb2_phy_power_on(struct phy *phy)
 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
 	int ret;
 
-	/* TODO Repeater */
+	if (qcom_snps_eusb2->has_repeater)
+		generic_phy_power_on(&qcom_snps_eusb2->repeater);
 
 	clk_prepare_enable(qcom_snps_eusb2->ref_clk);
 
@@ -314,8 +317,10 @@ static int qcom_snps_eusb2_phy_power_off(struct phy *phy)
 {
 	struct qcom_snps_eusb2_phy_priv *qcom_snps_eusb2 = dev_get_priv(phy->dev);
 
-	reset_assert_bulk(&qcom_snps_eusb2->resets);
-	clk_disable_unprepare(qcom_snps_eusb2->ref_clk);
+	if (qcom_snps_eusb2->has_repeater)
+		generic_phy_power_off(&qcom_snps_eusb2->repeater);
+	/* Leave eUSB2 PHY un-reset for warm-reset / 9008 PBL handoff */
+	(void)qcom_snps_eusb2;
 
 	return 0;
 }
@@ -341,6 +346,8 @@ static int qcom_snps_eusb2_phy_probe(struct udevice *dev)
 		printf("failed to get resets, ret = %d\n", ret);
 		return ret;
 	}
+	if (!generic_phy_get_by_index(dev, 0, &qcom_snps_eusb2->repeater))
+		qcom_snps_eusb2->has_repeater = true;
 
 	return 0;
 }

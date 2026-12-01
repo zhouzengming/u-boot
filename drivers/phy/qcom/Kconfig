@@ -69,6 +69,13 @@ config PHY_QCOM_USB_SNPS_FEMTO_V2
 	  High-Speed PHY driver. This driver supports the Hi-Speed PHY which
 	  is usually paired with Synopsys DWC3 USB IPs on MSM SOCs.
 
+config PHY_QCOM_EUSB2_REPEATER
+	bool "Qualcomm PMIC eUSB2 Repeater PHY"
+	depends on PHY && ARCH_SNAPDRAGON
+	help
+	  Enable support for the Qualcomm PMIC-integrated eUSB2 repeater PHY
+	  (such as PM8550B) paired with the Synopsys eUSB2 controller.
+
 config PHY_QCOM_SNPS_EUSB2
 	bool "Qualcomm Synopsys eUSB2 High-Speed PHY"
 	depends on PHY && ARCH_SNAPDRAGON
