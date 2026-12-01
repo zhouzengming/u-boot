@@ -16,6 +16,8 @@
 #include <generic-phy.h>
 #include <asm/gpio.h>
 #include <interconnect.h>
+#include <dm/lists.h>
+#include <reset-uclass.h>
 
 #include <linux/bitops.h>
 #include <linux/delay.h>
@@ -30,6 +32,7 @@
 #define UFS_CPU_MAX_BANDWIDTH	819200
 
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_hba *hba, bool enable);
+static int ufs_qcom_device_reset(struct ufs_hba *hba);
 static u32 ufs_qcom_get_core_clk_unipro_max_freq(struct ufs_hba *hba);
 
 static int ufs_qcom_enable_clks(struct ufs_qcom_priv *priv)
@@ -121,6 +124,7 @@ static int ufs_qcom_reset(struct ufs_hba *hba)
 			__func__, ret);
 
 	udelay(1100);
+	priv->is_dev_ref_clk_enabled = false;
 
 	return 0;
 }
@@ -188,11 +192,38 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
 	return UFS_HS_G3;
 }
 
+static void ufs_qcom_tune_pa_tactivate(struct ufs_hba *hba)
+{
+	static const u8 gran_to_us_table[] = { 1, 4, 8, 16, 32, 100 };
+	u32 granularity = 0, peer_granularity = 0;
+	u32 pa_tactivate = 0, peer_pa_tactivate = 0;
+	u32 pa_tactivate_us, peer_pa_tactivate_us;
+
+	if (ufshcd_dme_get(hba, UIC_ARG_MIB(PA_GRANULARITY), &granularity) ||
+	    ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_GRANULARITY), &peer_granularity))
+		return;
+	if (granularity < PA_GRANULARITY_MIN_VAL || granularity > PA_GRANULARITY_MAX_VAL ||
+	    peer_granularity < PA_GRANULARITY_MIN_VAL || peer_granularity > PA_GRANULARITY_MAX_VAL)
+		return;
+	if (ufshcd_dme_get(hba, UIC_ARG_MIB(PA_TACTIVATE), &pa_tactivate) ||
+	    ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_TACTIVATE), &peer_pa_tactivate))
+		return;
+
+	pa_tactivate_us = pa_tactivate * gran_to_us_table[granularity - 1];
+	peer_pa_tactivate_us = peer_pa_tactivate * gran_to_us_table[peer_granularity - 1];
+	if (pa_tactivate_us >= peer_pa_tactivate_us) {
+		u32 new_peer = pa_tactivate_us / gran_to_us_table[peer_granularity - 1] + 1;
+		ufshcd_dme_peer_set(hba, UIC_ARG_MIB(PA_TACTIVATE), new_peer);
+	}
+}
+
 static int ufs_get_max_pwr_mode(struct ufs_hba *hba,
 				struct ufs_pwr_mode_info *max_pwr_info)
 {
 	struct ufs_qcom_priv *priv = dev_get_priv(hba->dev);
 	u32 max_gear = ufs_qcom_get_hs_gear(hba);
+
+	ufs_qcom_tune_pa_tactivate(hba);
 
 	max_pwr_info->info.gear_rx = min(max_pwr_info->info.gear_rx, max_gear);
 	/* Qualcomm UFS only support symmetric Gear */
@@ -214,12 +245,6 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	struct phy phy;
 	int ret;
 
-	/* Reset UFS Host Controller and PHY */
-	ret = ufs_qcom_reset(hba);
-	if (ret)
-		dev_warn(hba->dev, "%s: host reset returned %d\n",
-			 __func__, ret);
-
 	/* get phy */
 	ret = generic_phy_get_by_name(hba->dev, "ufsphy", &phy);
 	if (ret) {
@@ -227,6 +252,15 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 			 __func__, ret);
 		return ret;
 	}
+
+	/* Ensure phy power_count drops to 0 before BCR reset so power_on re-programs registers */
+	generic_phy_power_off(&phy);
+
+	/* Reset UFS Host Controller and PHY */
+	ret = ufs_qcom_reset(hba);
+	if (ret)
+		dev_warn(hba->dev, "%s: host reset returned %d\n",
+			 __func__, ret);
 
 	/* phy initialization */
 	ret = generic_phy_init(&phy);
@@ -245,6 +279,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	}
 
 	ufs_qcom_select_unipro_mode(priv);
+	ufs_qcom_dev_ref_clk_ctrl(hba, true);
+	udelay(1000);
 
 	return 0;
 
@@ -291,6 +327,7 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
 		ufs_qcom_enable_hw_clk_gating(hba);
+		ufs_qcom_dev_ref_clk_ctrl(hba, true);
 		break;
 	default:
 		dev_err(hba->dev, "%s: invalid status %d\n", __func__, status);
@@ -315,9 +352,11 @@ static u32 ufs_qcom_get_core_clk_unipro_max_freq(struct ufs_hba *hba)
 	if (pos < 0)
 		goto fallback;
 
-	/* Try parsing the opps */
-	if (!ofnode_parse_phandle_with_args(node, "required-opps",
-					    NULL, 0, 0, &opp_table) &&
+	/* Try parsing operating-points-v2 (or legacy required-opps) */
+	if ((!ofnode_parse_phandle_with_args(node, "operating-points-v2",
+					     NULL, 0, 0, &opp_table) ||
+	     !ofnode_parse_phandle_with_args(node, "required-opps",
+					     NULL, 0, 0, &opp_table)) &&
 	    ofnode_device_is_compatible(opp_table.node, "operating-points-v2")) {
 		ofnode opp_node;
 
@@ -630,7 +669,7 @@ static int ufs_qcom_device_reset(struct ufs_hba *hba)
 	udelay(10);
 
 	dm_gpio_set_value(&priv->reset, false);
-	udelay(10);
+	mdelay(15);
 
 	return 0;
 }
@@ -671,6 +710,8 @@ static int ufs_qcom_probe(struct udevice *dev)
 
 	ret = ufshcd_probe(dev, &ufs_qcom_hba_ops);
 	if (ret) {
+		if (dm_gpio_is_valid(&priv->reset))
+			dm_gpio_free(dev, &priv->reset);
 		dev_err(dev, "ufshcd_probe() failed, ret:%d\n", ret);
 		return ret;
 	}
@@ -683,7 +724,45 @@ static const struct udevice_id ufs_qcom_ids[] = {
 	{},
 };
 
+
+static int ufs_qcom_phy_rst_assert(struct reset_ctl *rst)
+{
+	phys_addr_t base = dev_read_addr(rst->dev);
+	u32 val = readl(base + REG_UFS_CFG1) | UFS_PHY_SOFT_RESET;
+	writel(val, base + REG_UFS_CFG1);
+	readl(base + REG_UFS_CFG1);
+	return 0;
+}
+
+static int ufs_qcom_phy_rst_deassert(struct reset_ctl *rst)
+{
+	phys_addr_t base = dev_read_addr(rst->dev);
+	u32 val = readl(base + REG_UFS_CFG1) & ~UFS_PHY_SOFT_RESET;
+	writel(val, base + REG_UFS_CFG1);
+	readl(base + REG_UFS_CFG1);
+	return 0;
+}
+
+static const struct reset_ops ufs_qcom_phy_rst_ops = {
+	.rst_assert = ufs_qcom_phy_rst_assert,
+	.rst_deassert = ufs_qcom_phy_rst_deassert,
+};
+
+U_BOOT_DRIVER(qcom_ufshc_reset) = {
+	.name = "qcom-ufshc-reset",
+	.id = UCLASS_RESET,
+	.ops = &ufs_qcom_phy_rst_ops,
+};
+
+static int ufs_qcom_bind(struct udevice *dev)
+{
+	struct udevice *rdev;
+	return device_bind_driver_to_node(dev, "qcom-ufshc-reset", "ufshc-phy-reset",
+					  dev_ofnode(dev), &rdev);
+}
+
 U_BOOT_DRIVER(qcom_ufshcd) = {
+	.bind		= ufs_qcom_bind,
 	.name		= "qcom-ufshcd",
 	.id		= UCLASS_UFS,
 	.of_match	= ufs_qcom_ids,

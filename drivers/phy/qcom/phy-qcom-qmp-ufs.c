@@ -493,9 +493,6 @@ static const struct qmp_ufs_init_tbl sm8550_ufsphy_pcs[] = {
 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PLL_CNTL, 0x2b),
 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x04),
 	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x04),
-	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_PLL_CNTL, 0x33),
-	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HS_G5_SYNC_LENGTH_CAPABILITY, 0x4f),
-	QMP_PHY_INIT_CFG(QPHY_V6_PCS_UFS_RX_HSG5_SYNC_WAIT_TIME, 0x9e),
 };
 
 static const struct qmp_ufs_init_tbl sm8650_ufsphy_serdes[] = {
@@ -1222,10 +1219,12 @@ static const struct qmp_ufs_cfg sm8550_ufsphy_cfg = {
 		.serdes		= sm8550_ufsphy_hs_b_serdes,
 		.serdes_num	= ARRAY_SIZE(sm8550_ufsphy_hs_b_serdes),
 	},
-	.clk_list		= sdm845_ufs_phy_clk_l,
-	.num_clks		= ARRAY_SIZE(sdm845_ufs_phy_clk_l),
+	.clk_list		= sm8450_ufs_phy_clk_l,
+	.num_clks		= ARRAY_SIZE(sm8450_ufs_phy_clk_l),
 	.vreg_list		= qmp_ufs_vreg_l,
 	.num_vregs		= ARRAY_SIZE(qmp_ufs_vreg_l),
+	.reset_list		= qmp_ufs_reset_l,
+	.num_resets		= ARRAY_SIZE(qmp_ufs_reset_l),
 	.regs			= ufsphy_v6_regs_layout,
 
 	.no_pcs_sw_reset	= false,
@@ -1452,6 +1451,13 @@ static int qmp_ufs_power_on(struct phy *phy)
 	/* Power down PHY */
 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
 
+	if (!cfg->no_pcs_sw_reset && qmp->reset_count) {
+		int i;
+		for (i = 0; i < qmp->reset_count; i++)
+			reset_assert(&qmp->resets[i]);
+		udelay(20);
+	}
+
 	qmp_ufs_init_registers(qmp, cfg);
 
 	if (cfg->no_pcs_sw_reset) {
@@ -1460,6 +1466,11 @@ static int qmp_ufs_power_on(struct phy *phy)
 			dev_err(phy->dev, "qmp reset failed\n");
 			return ret;
 		}
+	} else if (qmp->reset_count) {
+		int i;
+		for (i = 0; i < qmp->reset_count; i++)
+			reset_deassert(&qmp->resets[i]);
+		udelay(50);
 	}
 
 	/* Pull PHY out of reset state */
@@ -1687,7 +1698,7 @@ static int qmp_ufs_probe(struct udevice *dev)
 		return ret;
 	}
 
-	if (qmp->cfg->no_pcs_sw_reset) {
+	if (qmp->cfg->no_pcs_sw_reset || qmp->cfg->num_resets) {
 		ret = qmp_ufs_reset_init(dev, qmp);
 		if (ret) {
 			dev_err(dev, "failed to get UFS resets\n");

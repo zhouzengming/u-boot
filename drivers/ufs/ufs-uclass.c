@@ -516,9 +516,9 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 
 		/* check if device is detected by inter-connect layer */
 		if (!ret && !ufshcd_is_device_present(hba)) {
-			dev_err(hba->dev, "%s: Device not present\n", __func__);
+			dev_dbg(hba->dev, "%s: Device not present yet, retrying\n", __func__);
+			mdelay(10);
 			ret = -ENXIO;
-			goto out;
 		}
 
 		/*
@@ -2182,7 +2182,7 @@ int ufshcd_probe(struct udevice *ufs_dev, struct ufs_hba_ops *hba_ops)
 	void __iomem *mmio_base;
 	int err;
 
-	device_find_first_child(ufs_dev, &scsi_dev);
+	device_find_first_child_by_uclass(ufs_dev, UCLASS_SCSI, &scsi_dev);
 	if (!scsi_dev)
 		return -ENODEV;
 
