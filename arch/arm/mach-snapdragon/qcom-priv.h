@@ -11,6 +11,15 @@ struct mm_region;
 struct qcom_factory_info {
 	bool initialized;
 	bool has_factory_part;
+	u32 soc_id;
+	u32 soc_ver;
+	u32 hw_plat;
+	u32 plat_ver;
+	u32 board_id;
+	u32 board_subtype;
+	char board_variant[32];
+	char applied_dtb[96];
+	char applied_dtbo[128];
 	char board_sn[64];
 	char phone_sn[64];
 	char slot_suffix[4];
@@ -39,6 +48,7 @@ struct qcom_ddr_info {
 
 const struct qcom_factory_info *qcom_get_factory_info(void);
 int qcom_parse_smem_ddr_info(struct qcom_ddr_info *out);
+int qcom_apply_board_overlays(void *blob);
 
 /**
  * enum qcom_boot_source - Track where we got loaded from.

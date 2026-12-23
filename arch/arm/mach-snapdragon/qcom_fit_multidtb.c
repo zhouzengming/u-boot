@@ -28,6 +28,8 @@
 
 #include "qcom_fit_multidtb.h"
 #include "qcom_hwdetect.h"
+#include <soc/qcom/smem.h>
+#include <soc/qcom/socinfo.h>
 
 /* FIT image filename on FAT partition and raw partition name */
 #define QCOM_FIT_FILENAME	"qclinux_fit.img"
@@ -881,6 +883,149 @@ static int qcom_get_fdt_image_data(void *fit, int images_node,
 	return 0;
 }
 
+static int qcom_score_dtb_ids(const void *dtb, int node_off, u32 soc_id,
+			      u32 soc_ver, u32 board_id, u32 subtype)
+{
+	const fdt32_t *msm_prop, *brd_prop;
+	int mlen = 0, blen = 0, i;
+	int msm_score = 0, brd_score = 0;
+	u32 hw_plat = board_id & 0xff;
+
+	if (!dtb || node_off < 0 || fdt_check_header(dtb))
+		return -1;
+
+	msm_prop = fdt_getprop(dtb, node_off, "qcom,msm-id", &mlen);
+	if (msm_prop && mlen >= (int)(2 * sizeof(fdt32_t))) {
+		for (i = 0; i + 1 < mlen / (int)sizeof(fdt32_t); i += 2) {
+			u32 id = fdt32_to_cpu(msm_prop[i]) & 0xffff;
+			u32 ver = fdt32_to_cpu(msm_prop[i + 1]);
+			int s = 0;
+
+			if (id != soc_id)
+				continue;
+			s = 100;
+			if (ver == soc_ver)
+				s += 40;
+			else if (SOCINFO_MAJOR(ver) == SOCINFO_MAJOR(soc_ver))
+				s += 20;
+			if (s > msm_score)
+				msm_score = s;
+		}
+		if (!msm_score)
+			return -1;
+	}
+
+	brd_prop = fdt_getprop(dtb, node_off, "qcom,board-id", &blen);
+	if (brd_prop && blen >= (int)(2 * sizeof(fdt32_t))) {
+		for (i = 0; i + 1 < blen / (int)sizeof(fdt32_t); i += 2) {
+			u32 bid = fdt32_to_cpu(brd_prop[i]);
+			u32 sub = fdt32_to_cpu(brd_prop[i + 1]) & 0xff;
+			int s = 0;
+
+			if ((bid & 0xff) != hw_plat)
+				continue;
+			s = 50;
+			if (bid == board_id)
+				s += 30;
+			else if (((bid >> 16) & 0xff) == ((board_id >> 16) & 0xff))
+				s += 15;
+			if (sub == (subtype & 0xff))
+				s += 25;
+			else if (sub == 0)
+				s += 5;
+			if (s > brd_score)
+				brd_score = s;
+		}
+		if (!brd_score)
+			return -1;
+	}
+
+	if (!msm_score && !brd_score)
+		return 0;
+	return msm_score + brd_score;
+}
+
+/**
+ * qcom_find_matching_config_by_dt_ids() - DtSelectLib-style qcom,msm-id / qcom,board-id match
+ * @fit: FIT image pointer
+ * @config_node: Returns best-matching configuration node offset
+ *
+ * Fallback for standard FIT images that carry qcom,msm-id and qcom,board-id
+ * properties in their DTB/DTBO payloads instead of a proprietary metadata DTB.
+ */
+static int qcom_find_matching_config_by_dt_ids(void *fit, int *config_node)
+{
+	const struct socinfo *info;
+	size_t item_size = 0;
+	u32 soc_id, soc_ver, hw_plat = 0, plat_ver = 0, subtype = 0, board_id;
+	int configs_node, images_node, cfg;
+	int best_cfg = -1, best_score = 0;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &item_size);
+	if (IS_ERR_OR_NULL(info) || item_size < offsetof(struct socinfo, build_id))
+		return -ENODEV;
+
+	soc_id = le32_to_cpu(info->id) & 0xffff;
+	soc_ver = le32_to_cpu(info->ver);
+	if (offsetof(struct socinfo, hw_plat) + sizeof(info->hw_plat) <= item_size)
+		hw_plat = le32_to_cpu(info->hw_plat);
+	if (offsetof(struct socinfo, plat_ver) + sizeof(info->plat_ver) <= item_size)
+		plat_ver = le32_to_cpu(info->plat_ver);
+	if (offsetof(struct socinfo, hw_plat_subtype) + sizeof(info->hw_plat_subtype) <= item_size)
+		subtype = le32_to_cpu(info->hw_plat_subtype);
+	board_id = ((SOCINFO_MAJOR(plat_ver) & 0xff) << 16) |
+		   ((SOCINFO_MINOR(plat_ver) & 0xff) << 8) |
+		   (hw_plat & 0xff);
+
+	configs_node = fdt_path_offset(fit, FIT_CONFS_PATH);
+	images_node = fdt_path_offset(fit, FIT_IMAGES_PATH);
+	if (configs_node < 0 || images_node < 0)
+		return -ENOENT;
+
+	fdt_for_each_subnode(cfg, fit, configs_node) {
+		int cfg_score = qcom_score_dtb_ids(fit, cfg, soc_id, soc_ver,
+						   board_id, subtype);
+		int total_score = (cfg_score > 0) ? cfg_score : 0;
+		bool rejected = (cfg_score < 0);
+		int idx;
+
+		for (idx = 0; !rejected; idx++) {
+			const char *img_name;
+			const void *img_data;
+			size_t img_sz;
+			int slen, s;
+
+			img_name = fdt_stringlist_get(fit, cfg, PROP_FDT, idx, &slen);
+			if (!img_name)
+				break;
+			if (qcom_get_fdt_image_data(fit, images_node, img_name,
+						    &img_data, &img_sz))
+				continue;
+			s = qcom_score_dtb_ids(img_data, 0, soc_id, soc_ver,
+					       board_id, subtype);
+			if (s < 0) {
+				rejected = true;
+				break;
+			}
+			total_score += s;
+		}
+
+		if (!rejected && total_score > best_score) {
+			best_score = total_score;
+			best_cfg = cfg;
+		}
+	}
+
+	if (best_cfg < 0)
+		return -ENOENT;
+
+	log_info("Selected FIT config '%s' via qcom,msm-id/board-id (score=%d, soc=%u, board=0x%06x/%#x)\n",
+		 fdt_get_name(fit, best_cfg, NULL), best_score,
+		 soc_id, board_id, subtype);
+	*config_node = best_cfg;
+	return 0;
+}
+
 /**
  * qcom_load_dtb_with_overlays() - Load DTB and apply overlays
  * @fit: FIT image pointer
@@ -1090,8 +1235,11 @@ int qcom_fit_multidtb_setup(void)
 	log_debug("Finding matching configuration\n");
 	ret = qcom_find_matching_config(fit, &bucket_list, &config_node);
 	if (ret) {
-		log_err("Failed to find matching configuration\n");
-		goto cleanup_bucket;
+		ret = qcom_find_matching_config_by_dt_ids(fit, &config_node);
+		if (ret) {
+			log_err("Failed to find matching configuration\n");
+			goto cleanup_bucket;
+		}
 	}
 
 	log_debug("Loading DTB and applying overlays\n");

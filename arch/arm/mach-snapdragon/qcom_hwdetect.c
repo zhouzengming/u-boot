@@ -96,22 +96,19 @@ static int qcom_get_ddr_size_type(u32 *ddr_type)
 
 int qcom_hwdetect_get_params(struct qcom_hw_params *params)
 {
-	struct udevice *hwinfo;
+	struct udevice *hwinfo = NULL;
 	struct socinfo *soc_info;
 	size_t size;
 	int ret;
-	u32 raw_version, reg_val, major, minor;
+	u32 raw_version, reg_val, major, minor, soc_ver;
+	bool have_hwinfo;
 
 	if (!params)
 		return -EINVAL;
 
 	memset(params, 0, sizeof(*params));
 
-	ret = qcom_get_hwinfo_dev(&hwinfo);
-	if (ret) {
-		log_err("qcom,hwinfo device not available\n");
-		return ret;
-	}
+	have_hwinfo = !qcom_get_hwinfo_dev(&hwinfo);
 
 	soc_info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
 	if (IS_ERR_OR_NULL(soc_info)) {
@@ -124,13 +121,14 @@ int qcom_hwdetect_get_params(struct qcom_hw_params *params)
 	raw_version = le32_to_cpu(soc_info->plat_ver);
 	params->board_version = (SOCINFO_MAJOR(raw_version) << 4) | SOCINFO_MINOR(raw_version);
 
-	ret = qcom_hwinfo_get_tcsr_hw_version(hwinfo, &reg_val);
-	if (ret) {
-		log_err("Failed to read TCSR HW version via qcom,hwinfo: %d\n", ret);
-		return ret;
+	if (have_hwinfo && !qcom_hwinfo_get_tcsr_hw_version(hwinfo, &reg_val)) {
+		major = (reg_val & TCSR_MAJOR_VERSION_MASK) >> TCSR_MAJOR_VERSION_SHIFT;
+		minor = (reg_val & TCSR_MINOR_VERSION_MASK) >> TCSR_MINOR_VERSION_SHIFT;
+	} else {
+		soc_ver = le32_to_cpu(soc_info->ver);
+		major = SOCINFO_MAJOR(soc_ver) & 0xff;
+		minor = SOCINFO_MINOR(soc_ver) & 0xff;
 	}
-	major = (reg_val & TCSR_MAJOR_VERSION_MASK) >> TCSR_MAJOR_VERSION_SHIFT;
-	minor = (reg_val & TCSR_MINOR_VERSION_MASK) >> TCSR_MINOR_VERSION_SHIFT;
 	params->chip_version = (major << 4) | minor;
 
 	params->platform = le32_to_cpu(soc_info->hw_plat);
@@ -146,10 +144,12 @@ int qcom_hwdetect_get_params(struct qcom_hw_params *params)
 	if (ret)
 		log_warning("Failed to get DDR size, defaulting to 0\n");
 
-	ret = qcom_hwinfo_get_storage_type(hwinfo, &params->storage_type);
-	if (ret) {
-		log_warning("Failed to detect storage type via qcom,hwinfo, defaulting to UFS\n");
-		params->storage_type = QCOM_HWINFO_STORAGE_UFS;
+	if (!have_hwinfo || qcom_hwinfo_get_storage_type(hwinfo, &params->storage_type)) {
+		struct udevice *ufs_dev = NULL;
+
+		uclass_first_device(UCLASS_UFS, &ufs_dev);
+		params->storage_type = ufs_dev ? QCOM_HWINFO_STORAGE_UFS :
+						 QCOM_HWINFO_STORAGE_EMMC;
 	}
 
 	log_debug("Hardware Parameters:\n");

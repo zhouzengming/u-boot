@@ -341,11 +341,20 @@ static bool qcom_name_in_disabled_cpus(const char *tz_name,
 	return false;
 }
 
+static bool qcom_node_matches_compat_substr(const void *blob, int node_off,
+					    const char *const *substrs);
+
 static void qcom_prune_disabled_cpu_topology(void *blob,
 					     const u32 *dis_ph, int dis_cnt,
 					     char dis_names[][16])
 {
+	static const char *const pmu_compats[] = {
+		"-pmu", "arm,armv8-pmuv3", NULL,
+	};
 	int cmap_off, cl_off, core_off, tz_root, tz_off;
+	int node_off, part_off;
+	u32 empty_ppi_ph[16];
+	int empty_ppi_cnt = 0;
 
 	if (dis_cnt <= 0)
 		return;
@@ -378,6 +387,94 @@ restart_cpumap:
 
 			if (!has_cores && !fdt_del_node(blob, cl_off))
 				goto restart_cpumap;
+		}
+	}
+
+	/*
+	 * Prune disabled CPU phandles from GICv3 ppi-partitions/interrupt-partition-*
+	 * affinity arrays so Linux gic_populate_ppi_partitions() never triggers
+	 * WARN_ON(cpu < 0) or WARN_ON(n <= 0) on harvested 6-core/4-core chips.
+	 */
+restart_ppi:
+	for (node_off = fdt_next_node(blob, -1, NULL);
+	     node_off >= 0;
+	     node_off = fdt_next_node(blob, node_off, NULL)) {
+		const char *nname = fdt_get_name(blob, node_off, NULL);
+
+		if (!nname || strcmp(nname, "ppi-partitions"))
+			continue;
+
+		fdt_for_each_subnode(part_off, blob, node_off) {
+			const fdt32_t *aff;
+			fdt32_t kept[32];
+			int plen = 0, total, kept_cnt = 0, i;
+
+			aff = fdt_getprop(blob, part_off, "affinity", &plen);
+			if (!aff || plen < (int)sizeof(fdt32_t))
+				continue;
+
+			total = plen / (int)sizeof(fdt32_t);
+			for (i = 0; i < total; i++) {
+				u32 ph = fdt32_to_cpu(aff[i]);
+
+				if (!qcom_phandle_in_list(ph, dis_ph, dis_cnt) &&
+				    kept_cnt < (int)ARRAY_SIZE(kept))
+					kept[kept_cnt++] = aff[i];
+			}
+
+			if (kept_cnt == total)
+				continue;
+
+			if (kept_cnt > 0) {
+				if (!fdt_setprop(blob, part_off, "affinity", kept,
+						 kept_cnt * sizeof(fdt32_t)))
+					goto restart_ppi;
+			} else {
+				u32 pph = fdt_get_phandle(blob, part_off);
+
+				if (pph && empty_ppi_cnt < (int)ARRAY_SIZE(empty_ppi_ph))
+					empty_ppi_ph[empty_ppi_cnt++] = pph;
+				log_info("Removing empty GICv3 PPI partition '%s'\n",
+					 fdt_get_name(blob, part_off, NULL));
+				if (!fdt_del_node(blob, part_off))
+					goto restart_ppi;
+			}
+		}
+	}
+
+	/* Disable per-cluster ARM PMU nodes whose entire PPI partition was fused off */
+	if (empty_ppi_cnt > 0) {
+restart_pmu:
+		for (node_off = fdt_next_node(blob, -1, NULL);
+		     node_off >= 0;
+		     node_off = fdt_next_node(blob, node_off, NULL)) {
+			const char *st;
+			const fdt32_t *irqs;
+			int ilen = 0, ncells, i;
+			bool dead_cluster = false;
+
+			if (!qcom_node_matches_compat_substr(blob, node_off, pmu_compats))
+				continue;
+			st = fdt_getprop(blob, node_off, "status", NULL);
+			if (st && !strcmp(st, "disabled"))
+				continue;
+
+			irqs = fdt_getprop(blob, node_off, "interrupts", &ilen);
+			ncells = ilen / (int)sizeof(fdt32_t);
+			for (i = 3; i < ncells; i += 4) {
+				if (qcom_phandle_in_list(fdt32_to_cpu(irqs[i]),
+							 empty_ppi_ph, empty_ppi_cnt)) {
+					dead_cluster = true;
+					break;
+				}
+			}
+
+			if (dead_cluster) {
+				log_info("Disabling PMU node '%s' for fused-off CPU cluster\n",
+					 fdt_get_name(blob, node_off, NULL));
+				if (!fdt_status_disabled(blob, node_off))
+					goto restart_pmu;
+			}
 		}
 	}
 
@@ -446,31 +543,147 @@ restart:
 	}
 }
 
+static bool qcom_fdt_node_effective_disabled(const void *blob, int node_off)
+{
+	int cur = node_off;
+	int guard = 0;
+
+	while (cur >= 0 && guard++ < 16) {
+		const char *st = fdt_getprop(blob, cur, "status", NULL);
+
+		if (st && !strcmp(st, "disabled"))
+			return true;
+		if (cur == 0)
+			break;
+		cur = fdt_parent_offset(blob, cur);
+	}
+	return false;
+}
+
+/*
+ * Remove sound-card DAI-link subnodes whose codec phandle (or ancestor bus,
+ * such as &mdss_dp0 under disabled &mdss, or &lt9611) was disabled, preventing
+ * qcom_snd_parse_of() from stalling forever in -EPROBE_DEFER on displayless SKUs.
+ */
+static void qcom_prune_disabled_sound_dai_links(void *blob)
+{
+	static const char *const snd_compats[] = { "-sndcard", NULL };
+	int snd_off, link_off;
+
+restart_snd:
+	for (snd_off = fdt_next_node(blob, -1, NULL);
+	     snd_off >= 0;
+	     snd_off = fdt_next_node(blob, snd_off, NULL)) {
+		const char *st;
+
+		if (!qcom_node_matches_compat_substr(blob, snd_off, snd_compats))
+			continue;
+		st = fdt_getprop(blob, snd_off, "status", NULL);
+		if (st && !strcmp(st, "disabled"))
+			continue;
+
+		fdt_for_each_subnode(link_off, blob, snd_off) {
+			int codec_sub, dlen = 0, ncells, idx = 0;
+			const fdt32_t *dais;
+
+			codec_sub = fdt_subnode_offset(blob, link_off, "codec");
+			if (codec_sub < 0)
+				continue;
+
+			dais = fdt_getprop(blob, codec_sub, "sound-dai", &dlen);
+			if (!dais || dlen < (int)sizeof(fdt32_t))
+				continue;
+
+			ncells = dlen / (int)sizeof(fdt32_t);
+			while (idx < ncells) {
+				u32 ph = fdt32_to_cpu(dais[idx]);
+				int target_off = fdt_node_offset_by_phandle(blob, ph);
+				const fdt32_t *sc;
+				int sclen = 0, dai_cells = 0;
+
+				if (target_off < 0 ||
+				    qcom_fdt_node_effective_disabled(blob, target_off)) {
+					log_info("Pruning sound DAI link '%s' (codec disabled)\n",
+						 fdt_get_name(blob, link_off, NULL));
+					if (!fdt_del_node(blob, link_off))
+						goto restart_snd;
+					break;
+				}
+
+				sc = fdt_getprop(blob, target_off, "#sound-dai-cells", &sclen);
+				if (sc && sclen >= (int)sizeof(fdt32_t))
+					dai_cells = (int)fdt32_to_cpu(*sc);
+				if (dai_cells < 0 || dai_cells > 8)
+					break;
+				idx += 1 + dai_cells;
+			}
+		}
+	}
+}
+
 static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 				       size_t item_size)
 {
-	static const char *const gpu_compats[] = { "qcom,adreno", NULL };
-	static const char *const video_compats[] = { "-iris", "-venus", NULL };
-	static const char *const cam_compats[] = { "-camss", "-cci", NULL };
-	static const char *const disp_compats[] = { "-mdss", NULL };
-	static const char *const modem_compats[] = { "-mpss-pas", "-mss-pil", NULL };
-	static const char *const wlan_compats[] = { "pci17cb,110", "-wpss-pas", NULL };
-	static const char *const cdsp_compats[] = { "-cdsp-pas", "-nsp", NULL };
-	static const char *const spss_compats[] = { "-spss", NULL };
+	static const char *const gpu_compats[] = {
+		"qcom,adreno", "-gpucc", NULL,
+	};
+	static const char *const video_compats[] = {
+		"-iris", "-venus", "-videocc", NULL,
+	};
+	static const char *const cam_compats[] = {
+		"-camss", "-camcc", "-cci", "lontium,lt6911", NULL,
+	};
+	static const char *const disp_compats[] = {
+		"-mdss", "-dispcc", "lontium,lt9611", NULL,
+	};
+	static const char *const audio_compats[] = {
+		"-adsp-pas", "-lpass", "-sndcard", "qcom,wcd938", NULL,
+	};
+	static const char *const modem_compats[] = {
+		"-mpss-pas", "-mss-pil", NULL,
+	};
+	static const char *const wlan_compats[] = {
+		"pci17cb,110", "-wpss-pas", "qcom,wcn7850", "qcom,wcn6855", NULL,
+	};
+	static const char *const cdsp_compats[] = {
+		"-cdsp-pas", "-nsp", NULL,
+	};
+	static const char *const sensors_compats[] = {
+		"-slpi-pas", NULL,
+	};
+	static const char *const spss_compats[] = {
+		"-spss", NULL,
+	};
+	static const char *const eva_compats[] = {
+		"-eva", "-cvp", NULL,
+	};
+	u32 soc_id = le32_to_cpu(info->id) & 0xffff;
 	u32 nparts = le32_to_cpu(info->num_subset_parts);
 	u32 pt_off = le32_to_cpu(info->nsubset_parts_array_offset);
+	u32 defect_mask = 0;
 	u32 p;
 
-	if (!nparts || nparts > 32 ||
-	    pt_off < offsetof(struct socinfo, nmodem_supported) ||
-	    (size_t)pt_off + (size_t)nparts * sizeof(u32) > item_size)
+	/* Headless Kalama/KalamaP compute-only SoC IDs omit MDSS/Display silicon */
+	if (soc_id == 600 || soc_id == 601)
+		defect_mask |= BIT(SOCINFO_PART_DISPLAY);
+
+	if (nparts && nparts <= 32 &&
+	    pt_off >= offsetof(struct socinfo, nmodem_supported) &&
+	    (size_t)pt_off + (size_t)nparts * sizeof(u32) <= item_size) {
+		for (p = 1; p < nparts; p++) {
+			u32 defective = get_unaligned_le32((const u8 *)info +
+							   pt_off + p * sizeof(u32));
+
+			if (defective)
+				defect_mask |= BIT(p);
+		}
+	}
+
+	if (!defect_mask)
 		return;
 
-	for (p = 1; p < nparts; p++) {
-		u32 defective = get_unaligned_le32((const u8 *)info +
-						   pt_off + p * sizeof(u32));
-
-		if (!defective)
+	for (p = 1; p < 32; p++) {
+		if (!(defect_mask & BIT(p)))
 			continue;
 
 		switch (p) {
@@ -484,7 +697,11 @@ static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 			qcom_disable_nodes_by_compat_substr(blob, "CAMERA", cam_compats);
 			break;
 		case SOCINFO_PART_DISPLAY:
+		case SOCINFO_PART_DISPLAY1:
 			qcom_disable_nodes_by_compat_substr(blob, "DISPLAY", disp_compats);
+			break;
+		case SOCINFO_PART_AUDIO:
+			qcom_disable_nodes_by_compat_substr(blob, "AUDIO", audio_compats);
 			break;
 		case SOCINFO_PART_MODEM:
 			qcom_disable_nodes_by_compat_substr(blob, "MODEM", modem_compats);
@@ -494,16 +711,26 @@ static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 			break;
 		case SOCINFO_PART_COMP:
 		case SOCINFO_PART_NPU:
+		case SOCINFO_PART_COMP1:
 		case SOCINFO_PART_NSP:
 			qcom_disable_nodes_by_compat_substr(blob, "CDSP/NSP", cdsp_compats);
 			break;
+		case SOCINFO_PART_SENSORS:
+			qcom_disable_nodes_by_compat_substr(blob, "SENSORS", sensors_compats);
+			break;
 		case SOCINFO_PART_SPSS:
 			qcom_disable_nodes_by_compat_substr(blob, "SPSS", spss_compats);
+			break;
+		case SOCINFO_PART_EVA:
+			qcom_disable_nodes_by_compat_substr(blob, "EVA", eva_compats);
 			break;
 		default:
 			break;
 		}
 	}
+
+	if (defect_mask & (BIT(SOCINFO_PART_DISPLAY) | BIT(SOCINFO_PART_DISPLAY1)))
+		qcom_prune_disabled_sound_dai_links(blob);
 }
 
 /*
@@ -619,7 +846,10 @@ restart_scan:
 					  cluster_idx * sizeof(u32));
 		if (mask & BIT(core_idx)) {
 			u32 ph = fdt_get_phandle(blob, cpu_off);
+			char cpu_name[32];
 
+			strlcpy(cpu_name, fdt_get_name(blob, cpu_off, NULL) ?: "",
+				sizeof(cpu_name));
 			if (dis_cnt < (int)ARRAY_SIZE(dis_phandles)) {
 				dis_phandles[dis_cnt] = ph;
 				snprintf(dis_names[dis_cnt], sizeof(dis_names[0]),
@@ -627,9 +857,12 @@ restart_scan:
 				dis_cnt++;
 			}
 			log_info("Disabling fused-off CPU %s (MPIDR %#llx, cluster %u core %u)\n",
-				 fdt_get_name(blob, cpu_off, NULL), mpidr,
-				 cluster_idx, core_idx);
-			if (!fdt_status_disabled(blob, cpu_off))
+				 cpu_name, mpidr, cluster_idx, core_idx);
+			fdt_setprop_string(blob, cpu_off, "enable-method", "none");
+			cpus_off = fdt_path_offset(blob, "/cpus");
+			cpu_off = (cpus_off >= 0 && cpu_name[0]) ?
+				  fdt_subnode_offset(blob, cpus_off, cpu_name) : -1;
+			if (cpu_off >= 0 && !fdt_status_disabled(blob, cpu_off))
 				goto restart_scan;
 		}
 	}
@@ -830,6 +1063,28 @@ static void qcom_of_fixup_factory_and_ddr(void *blob)
 		fdt_setprop_string(blob, chosen, "qcom,board-serial", fi->board_sn);
 	if (fi && fi->phone_sn[0])
 		fdt_setprop_string(blob, chosen, "qcom,device-serial", fi->phone_sn);
+	if (fi && fi->soc_id) {
+		fdt32_t msm_cells[2] = {
+			cpu_to_fdt32(fi->soc_id),
+			cpu_to_fdt32(fi->soc_ver),
+		};
+		fdt32_t brd_cells[2] = {
+			cpu_to_fdt32(fi->board_id),
+			cpu_to_fdt32(fi->board_subtype),
+		};
+
+		fdt_setprop(blob, chosen, "qcom,msm-id", msm_cells, sizeof(msm_cells));
+		fdt_setprop(blob, chosen, "qcom,board-id", brd_cells, sizeof(brd_cells));
+	}
+	if (fi && fi->board_variant[0])
+		fdt_setprop_string(blob, chosen, "qcom,board-variant",
+				   fi->board_variant);
+	if (fi && fi->applied_dtb[0])
+		fdt_setprop_string(blob, chosen, "qcom,applied-dtb",
+				   fi->applied_dtb);
+	if (fi && fi->applied_dtbo[0])
+		fdt_setprop_string(blob, chosen, "qcom,applied-dtbo",
+				   fi->applied_dtbo);
 
 	if (!qcom_parse_smem_ddr_info(&ddr) && ddr.valid) {
 		if (ddr.type_name)
@@ -943,6 +1198,7 @@ int __weak ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unus
 	const void *prop;
 	int proplen;
 
+	qcom_apply_board_overlays(blob);
 	qcom_of_fixup_partial_goods(blob);
 	qcom_of_fixup_ramoops(blob);
 	qcom_of_fixup_factory_and_ddr(blob);

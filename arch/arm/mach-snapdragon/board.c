@@ -670,8 +670,9 @@ static bool qcom_parse_mac_text(const char *s, u8 out[6])
 	return true;
 }
 
-static void qcom_sanitize_ascii_token(const char *src, loff_t len,
-				      char *dst, size_t dst_sz)
+static void qcom_sanitize_ascii_token_min(const char *src, loff_t len,
+					  char *dst, size_t dst_sz,
+					  size_t min_len)
 {
 	size_t w = 0;
 	loff_t i;
@@ -699,11 +700,17 @@ static void qcom_sanitize_ascii_token(const char *src, loff_t len,
 			dst[w++] = (char)c;
 	}
 
-	if (!non_zero || w < 4) {
+	if (!non_zero || w < min_len) {
 		dst[0] = '\0';
 		return;
 	}
 	dst[w] = '\0';
+}
+
+static void qcom_sanitize_ascii_token(const char *src, loff_t len,
+				      char *dst, size_t dst_sz)
+{
+	qcom_sanitize_ascii_token_min(src, len, dst, dst_sz, 4);
 }
 
 static void qcom_derive_chip_mac(const char *role, u8 out[6])
@@ -838,6 +845,24 @@ static void qcom_load_factory_calibration(void)
 					    raw, raw_sz, &nread) &&
 		    qcom_parse_mac_text(raw, g_factory_info.bt_mac))
 			g_factory_info.bt_from_factory = true;
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/board.txt",
+					    raw, raw_sz, &nread) ||
+		    !qcom_factory_read_text(fdesc, fpart, "/model.txt",
+					    raw, raw_sz, &nread)) {
+			size_t k;
+
+			qcom_sanitize_ascii_token_min(raw, nread,
+						      g_factory_info.board_variant,
+						      sizeof(g_factory_info.board_variant),
+						      2);
+			for (k = 0; g_factory_info.board_variant[k]; k++) {
+				char ch = g_factory_info.board_variant[k];
+
+				if (ch == '/' || ch == '\\')
+					g_factory_info.board_variant[k] = '-';
+			}
+		}
 	}
 
 	if (!g_factory_info.lan_from_factory)
@@ -861,6 +886,10 @@ static void qcom_load_factory_calibration(void)
 
 	if (g_factory_info.board_sn[0])
 		env_set("fastboot.board-serial", g_factory_info.board_sn);
+	if (g_factory_info.board_variant[0]) {
+		env_set("board_variant", g_factory_info.board_variant);
+		env_set("fastboot.board-variant", g_factory_info.board_variant);
+	}
 
 	log_info("Identity: SN=%s LAN=%pM(%s) WIFI=%pM(%s) BT=%pM(%s)\n",
 		 g_factory_info.board_sn[0] ? g_factory_info.board_sn : "soc-default",
@@ -913,12 +942,39 @@ static void qcom_export_socinfo_vars(void)
 
 	fmt = le32_to_cpu(info->fmt);
 	ver = le32_to_cpu(info->ver);
+	g_factory_info.soc_id = le32_to_cpu(info->id);
+	g_factory_info.soc_ver = ver;
 
-	snprintf(buf, sizeof(buf), "%u", le32_to_cpu(info->id));
+	snprintf(buf, sizeof(buf), "%u", g_factory_info.soc_id);
+	env_set("soc_id", buf);
 	env_set("fastboot.soc-id", buf);
+	env_set_hex("soc_rev", ver);
 
 	snprintf(buf, sizeof(buf), "%u.%u", SOCINFO_MAJOR(ver), SOCINFO_MINOR(ver));
 	env_set("fastboot.soc-rev", buf);
+
+	if (offsetof(struct socinfo, hw_plat) + sizeof(info->hw_plat) <= item_size)
+		g_factory_info.hw_plat = le32_to_cpu(info->hw_plat);
+	if (offsetof(struct socinfo, plat_ver) + sizeof(info->plat_ver) <= item_size)
+		g_factory_info.plat_ver = le32_to_cpu(info->plat_ver);
+	if (offsetof(struct socinfo, hw_plat_subtype) + sizeof(info->hw_plat_subtype) <= item_size)
+		g_factory_info.board_subtype = le32_to_cpu(info->hw_plat_subtype);
+
+	g_factory_info.board_id =
+		((SOCINFO_MAJOR(g_factory_info.plat_ver) & 0xff) << 16) |
+		((SOCINFO_MINOR(g_factory_info.plat_ver) & 0xff) << 8) |
+		(g_factory_info.hw_plat & 0xff);
+
+	snprintf(buf, sizeof(buf), "0x%06x", g_factory_info.board_id);
+	env_set("board_id", buf);
+	env_set("fastboot.board-id", buf);
+
+	snprintf(buf, sizeof(buf), "0x%x", g_factory_info.board_subtype);
+	env_set("board_subtype", buf);
+	env_set("fastboot.board-subtype", buf);
+
+	snprintf(buf, sizeof(buf), "%u", g_factory_info.hw_plat);
+	env_set("fastboot.hw-platform", buf);
 
 	if (offsetof(struct socinfo, chip_id) + sizeof(info->chip_id) <= item_size) {
 		memcpy(chip_id, info->chip_id, SMEM_SOCINFO_CHIP_ID_LENGTH);
@@ -988,6 +1044,196 @@ static void qcom_export_socinfo_vars(void)
 			env_set("fastboot.subset-parts-mask", buf);
 		}
 	}
+}
+
+static int qcom_rootfs_read_file(const char *path, void *dst, loff_t max_bytes,
+				 loff_t *actread)
+{
+	const char *ifname = env_get("root_devtype");
+	const char *devnum = env_get("root_devnum");
+	const char *part = env_get("root_part");
+	char dev_part[32];
+	int ret;
+
+	if (!ifname || !devnum || !part || !path)
+		return -ENODEV;
+
+	snprintf(dev_part, sizeof(dev_part), "%s:%s", devnum, part);
+	if (fs_set_blk_dev(ifname, dev_part, FS_TYPE_ANY))
+		return -ENOENT;
+	if (!fs_exists(path))
+		return -ENOENT;
+
+	if (fs_set_blk_dev(ifname, dev_part, FS_TYPE_ANY))
+		return -ENOENT;
+	ret = fs_read(path, map_to_sysmem(dst), 0, max_bytes, actread);
+	if (ret < 0 || *actread <= 0)
+		return -EIO;
+
+	return 0;
+}
+
+static bool qcom_rootfs_file_exists(const char *path)
+{
+	const char *ifname = env_get("root_devtype");
+	const char *devnum = env_get("root_devnum");
+	const char *part = env_get("root_part");
+	char dev_part[32];
+
+	if (!ifname || !devnum || !part || !path)
+		return false;
+
+	snprintf(dev_part, sizeof(dev_part), "%s:%s", devnum, part);
+	if (fs_set_blk_dev(ifname, dev_part, FS_TYPE_ANY))
+		return false;
+
+	return fs_exists(path) != 0;
+}
+
+static void qcom_resolve_board_dtb(void)
+{
+	char cands[4][96];
+	int n = 0, i;
+	ulong fdt_addr_r;
+
+	if (!env_get("root_part") || !g_factory_info.soc_id)
+		return;
+
+	if (g_factory_info.board_variant[0])
+		snprintf(cands[n++], sizeof(cands[0]), "/boot/dtb-%s.dtb",
+			 g_factory_info.board_variant);
+
+	snprintf(cands[n++], sizeof(cands[0]),
+		 "/boot/dtb-soc%u-board%06x-sub%x.dtb",
+		 g_factory_info.soc_id, g_factory_info.board_id,
+		 g_factory_info.board_subtype);
+	snprintf(cands[n++], sizeof(cands[0]),
+		 "/boot/dtb-board%06x-sub%x.dtb",
+		 g_factory_info.board_id, g_factory_info.board_subtype);
+	snprintf(cands[n++], sizeof(cands[0]),
+		 "/boot/dtb-soc%u.dtb", g_factory_info.soc_id);
+
+	fdt_addr_r = env_get_hex("fdt_addr_r", 0);
+
+	for (i = 0; i < n; i++) {
+		loff_t nread = 0;
+		void *buf;
+
+		if (!qcom_rootfs_file_exists(cands[i]))
+			continue;
+
+		strlcpy(g_factory_info.applied_dtb, cands[i],
+			sizeof(g_factory_info.applied_dtb));
+		env_set("fdt_variant_path", cands[i]);
+		if (!strncmp(cands[i], "/boot/", 6))
+			env_set("fdtfile", cands[i] + 6);
+
+		if (fdt_addr_r) {
+			buf = map_sysmem(fdt_addr_r, SZ_1M);
+			if (!qcom_rootfs_read_file(cands[i], buf, SZ_1M, &nread) &&
+			    nread > (loff_t)sizeof(struct fdt_header) &&
+			    !fdt_check_header(buf)) {
+				env_set_hex("fdt_addr", fdt_addr_r);
+			}
+		}
+
+		log_info("Matched multi-board DTB '%s' (soc=%u board_id=0x%06x sub=0x%x)\n",
+			 cands[i], g_factory_info.soc_id,
+			 g_factory_info.board_id, g_factory_info.board_subtype);
+		return;
+	}
+}
+
+int qcom_apply_board_overlays(void *blob)
+{
+	char ov_cands[4][96];
+	int n = 0, i, applied = 0;
+	u32 avail_sz;
+	void *tmp_buf;
+
+	if (!blob || fdt_check_header(blob) || !env_get("root_part") ||
+	    !g_factory_info.soc_id)
+		return 0;
+
+	avail_sz = fdt_totalsize(blob);
+
+	/*
+	 * If a board-variant replacement DTB was discovered on /boot/ while
+	 * extlinux loaded the generic base DTB, swap it in-place within the
+	 * existing LMB-padded FDT buffer without exceeding avail_sz.
+	 */
+	if (g_factory_info.applied_dtb[0]) {
+		loff_t dtb_len = 0;
+
+		tmp_buf = malloc_cache_aligned(SZ_512K);
+		if (tmp_buf) {
+			if (!qcom_rootfs_read_file(g_factory_info.applied_dtb,
+						   tmp_buf, SZ_512K, &dtb_len) &&
+			    dtb_len > (loff_t)sizeof(struct fdt_header) &&
+			    !fdt_check_header(tmp_buf) &&
+			    fdt_totalsize(tmp_buf) + SZ_8K <= avail_sz) {
+				if (!fdt_open_into(tmp_buf, blob, avail_sz))
+					log_info("Activated variant base DTB '%s'\n",
+						 g_factory_info.applied_dtb);
+			}
+			free(tmp_buf);
+		}
+	}
+
+	if (!IS_ENABLED(CONFIG_OF_LIBFDT_OVERLAY))
+		return 0;
+
+	snprintf(ov_cands[n++], sizeof(ov_cands[0]),
+		 "/boot/overlays/soc%u.dtbo", g_factory_info.soc_id);
+	snprintf(ov_cands[n++], sizeof(ov_cands[0]),
+		 "/boot/overlays/board%06x-sub%x.dtbo",
+		 g_factory_info.board_id, g_factory_info.board_subtype);
+	snprintf(ov_cands[n++], sizeof(ov_cands[0]),
+		 "/boot/overlays/soc%u-board%06x-sub%x.dtbo",
+		 g_factory_info.soc_id, g_factory_info.board_id,
+		 g_factory_info.board_subtype);
+	if (g_factory_info.board_variant[0])
+		snprintf(ov_cands[n++], sizeof(ov_cands[0]),
+			 "/boot/overlays/variant-%s.dtbo",
+			 g_factory_info.board_variant);
+
+	tmp_buf = malloc_cache_aligned(SZ_256K);
+	if (!tmp_buf)
+		return -ENOMEM;
+
+	g_factory_info.applied_dtbo[0] = '\0';
+	for (i = 0; i < n; i++) {
+		loff_t ov_len = 0;
+		const char *base;
+		size_t cur_len;
+
+		if (!qcom_rootfs_file_exists(ov_cands[i]))
+			continue;
+		if (qcom_rootfs_read_file(ov_cands[i], tmp_buf, SZ_256K, &ov_len))
+			continue;
+		if (ov_len <= (loff_t)sizeof(struct fdt_header) ||
+		    fdt_check_header(tmp_buf)) {
+			log_warning("Skipping invalid DTBO '%s'\n", ov_cands[i]);
+			continue;
+		}
+		if (fdt_overlay_apply_verbose(blob, tmp_buf)) {
+			log_warning("Failed to apply board DTBO '%s'\n", ov_cands[i]);
+			continue;
+		}
+
+		base = strrchr(ov_cands[i], '/');
+		base = base ? base + 1 : ov_cands[i];
+		cur_len = strlen(g_factory_info.applied_dtbo);
+		snprintf(g_factory_info.applied_dtbo + cur_len,
+			 sizeof(g_factory_info.applied_dtbo) - cur_len,
+			 "%s%s", cur_len ? "," : "", base);
+		log_info("Applied board-variant DTBO '%s' (%lld bytes)\n",
+			 ov_cands[i], ov_len);
+		applied++;
+	}
+
+	free(tmp_buf);
+	return applied;
 }
 
 bool fastboot_block_is_protected(const char *part_name)
@@ -1096,6 +1342,7 @@ int board_late_init(void)
 
 	qcom_detect_slot_and_root();
 	qcom_load_factory_calibration();
+	qcom_resolve_board_dtb();
 
 	/* Configure the dfu_string for capsule updates */
 	qcom_configure_capsule_updates();
