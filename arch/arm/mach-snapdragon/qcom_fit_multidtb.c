@@ -565,6 +565,17 @@ static int qcom_load_raw_partition(const char *partname, void **fitp,
 		desc = NULL;
 	}
 
+	if (!desc && strcmp(partname, "dtb") != 0) {
+		blk_foreach_probe(BLKF_BOTH, blk_dev) {
+			desc = dev_get_uclass_plat(blk_dev);
+			if (!desc)
+				continue;
+			if (part_get_info_by_name(desc, "dtb", &part_info) >= 0)
+				break;
+			desc = NULL;
+		}
+	}
+
 	if (!desc) {
 		log_err("Partition '%s' not found on any block device\n", partname);
 		return -ENOENT;
@@ -1020,14 +1031,21 @@ int qcom_fit_multidtb_setup(void)
 	struct qcom_hw_params hw_params;
 	LIST_HEAD(bucket_list);
 	int config_node;
+	const char *slot_suffix = env_get("slot_suffix");
+	char dtb_part[16];
 	void *final_dtb = NULL;
 	size_t final_dtb_size = 0;
 	int ret;
 
+	if (slot_suffix && *slot_suffix)
+		snprintf(dtb_part, sizeof(dtb_part), "dtb%s", slot_suffix);
+	else
+		strlcpy(dtb_part, QCOM_FIT_PARTNAME, sizeof(dtb_part));
+
 	log_debug("=== FIT Multi-DTB Selection ===\n");
 
 	log_debug("Loading FIT image\n");
-	ret = qcom_load_fit_image(QCOM_FIT_FILENAME, QCOM_FIT_PARTNAME,
+	ret = qcom_load_fit_image(QCOM_FIT_FILENAME, dtb_part,
 				  &fit, &fit_size);
 	if (ret) {
 		log_err("Failed to load FIT image\n");

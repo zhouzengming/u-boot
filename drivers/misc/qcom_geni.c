@@ -8,6 +8,7 @@
 
 #include <blk.h>
 #include <cpu_func.h>
+#include <env.h>
 #include <malloc.h>
 #include <asm/system.h>
 #include <linux/arm-smccc.h>
@@ -490,27 +491,51 @@ static int geni_se_of_to_plat(struct udevice *dev)
 	return 0;
 }
 
-#define QUPFW_PART_TYPE_GUID "21d1219f-2ed1-4ab4-930a-41a16ae75f7f"
+#define QUPFW_PART_TYPE_GUID		"21d1219f-2ed1-4ab4-930a-41a16ae75f7f"
+#define QCOM_INACTIVE_PART_TYPE_GUID	"77036cd4-03d5-42bb-8ed1-37e5a88baa34"
 
 static int find_qupfw_part(struct udevice **blk_dev, struct disk_partition *part_info)
 {
+	const char *slot_suffix = env_get("slot_suffix");
+	char target_name[16];
 	struct blk_desc *desc;
-	int ret, partnum;
+	int pass, ret, partnum;
 
-	uclass_foreach_dev_probe(UCLASS_BLK, *blk_dev) {
-		if (device_get_uclass_id(*blk_dev) != UCLASS_BLK)
-			continue;
+	if (!slot_suffix || !*slot_suffix)
+		slot_suffix = "_a";
+	snprintf(target_name, sizeof(target_name), "qupfw%s", slot_suffix);
 
-		desc = dev_get_uclass_plat(*blk_dev);
-		if (!desc || desc->part_type == PART_TYPE_UNKNOWN)
-			continue;
-		for (partnum = 1;; partnum++) {
-			ret = part_get_info(desc, partnum, part_info);
-			if (ret)
-				break;
-			if (!strcasecmp(part_info->type_guid, QUPFW_PART_TYPE_GUID) ||
-			    !strcmp(part_info->name, "qupfw_a"))
-				return 0;
+	for (pass = 0; pass < 2; pass++) {
+		uclass_foreach_dev_probe(UCLASS_BLK, *blk_dev) {
+			if (device_get_uclass_id(*blk_dev) != UCLASS_BLK)
+				continue;
+
+			desc = dev_get_uclass_plat(*blk_dev);
+			if (!desc || desc->part_type == PART_TYPE_UNKNOWN)
+				continue;
+			for (partnum = 1;; partnum++) {
+				const char *pname;
+
+				ret = part_get_info(desc, partnum, part_info);
+				if (ret)
+					break;
+				pname = (const char *)part_info->name;
+
+				if (pass == 0) {
+					if (!strcasecmp(part_info->type_guid,
+							QUPFW_PART_TYPE_GUID))
+						return 0;
+					if (!strcmp(pname, target_name) &&
+					    strcasecmp(part_info->type_guid,
+						       QCOM_INACTIVE_PART_TYPE_GUID) != 0)
+						return 0;
+				} else if (!strcmp(pname, target_name) ||
+					   !strcmp(pname, "qupfw") ||
+					   !strcmp(pname, "qupfw_a") ||
+					   !strcmp(pname, "qupfw_b")) {
+					return 0;
+				}
+			}
 		}
 	}
 

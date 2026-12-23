@@ -18,6 +18,7 @@
 
 #define pr_fmt(fmt) "of_fixup: " fmt
 
+#include <asm-generic/unaligned.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dm/of_access.h>
 #include <dm/of.h>
@@ -25,8 +26,12 @@
 #include <dm/lists.h>
 #include <event.h>
 #include <fdt_support.h>
+#include <linux/bitops.h>
+#include <linux/err.h>
 #include <linux/errno.h>
 #include <linker_lists.h>
+#include <soc/qcom/smem.h>
+#include <soc/qcom/socinfo.h>
 #include <stdlib.h>
 #include <tee/optee.h>
 #include <time.h>
@@ -281,6 +286,141 @@ static int qcom_of_fixup_nodes(void * __maybe_unused ctx, struct event *event)
 
 EVENT_SPY_FULL(EVT_OF_LIVE_BUILT, qcom_of_fixup_nodes);
 
+static int qcom_fdt_read_cpu_mpidr(const void *blob, int cpu_off, int addr_cells, u64 *mpidr)
+{
+	const void *reg;
+	int len;
+
+	reg = fdt_getprop(blob, cpu_off, "reg", &len);
+	if (!reg)
+		return -ENOENT;
+
+	if (addr_cells == 2 && len >= 8)
+		*mpidr = get_unaligned_be64(reg) & 0xffffffULL;
+	else if (addr_cells == 1 && len >= 4)
+		*mpidr = fdt32_to_cpu(*(const fdt32_t *)reg) & 0xffffffULL;
+	else
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * Disable fused-off CPU cores in the target kernel FDT according to Qualcomm
+ * SMEM socinfo (SMEM_HW_SW_BUILD_ID v14+) Partial Goods / Defective CPU masks
+ * populated by XBL from QFPROM fuses (e.g. 6-core harvested QCS8550/QCS6490 SKUs).
+ */
+static void qcom_of_fixup_partial_goods(void *blob)
+{
+	const struct socinfo *info;
+	size_t item_size = 0;
+	u32 fmt, num_clusters, cluster_off;
+	bool has_defective_cpus = false;
+	bool dynamiq = true;
+	u64 boot_mpidr = 0;
+	int cpus_off, cpu_off, addr_cells;
+	u32 c;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &item_size);
+	if (IS_ERR_OR_NULL(info) ||
+	    item_size < offsetof(struct socinfo, nmodem_supported))
+		return;
+
+	fmt = le32_to_cpu(info->fmt);
+	if (SOCINFO_MAJOR(fmt) != 0 || SOCINFO_MINOR(fmt) < 14)
+		return;
+
+	num_clusters = le32_to_cpu(info->num_clusters);
+	cluster_off = le32_to_cpu(info->ncluster_array_offset);
+	if (!num_clusters || num_clusters > 16 ||
+	    cluster_off < offsetof(struct socinfo, nmodem_supported) ||
+	    (size_t)cluster_off + (size_t)num_clusters * sizeof(u32) > item_size)
+		return;
+
+	for (c = 0; c < num_clusters; c++) {
+		u32 mask = get_unaligned_le32((const u8 *)info + cluster_off + c * sizeof(u32));
+
+		if (mask) {
+			has_defective_cpus = true;
+			break;
+		}
+	}
+	if (!has_defective_cpus)
+		return;
+
+	asm volatile("mrs %0, mpidr_el1" : "=r"(boot_mpidr));
+	boot_mpidr &= 0xffffffULL;
+
+	cpus_off = fdt_path_offset(blob, "/cpus");
+	if (cpus_off < 0)
+		return;
+
+	addr_cells = fdt_address_cells(blob, cpus_off);
+	if (addr_cells != 1 && addr_cells != 2)
+		return;
+
+	/* Detect ARMv8.2+ DynamIQ (Aff2=cluster, Aff1=core, Aff0=0) vs legacy Aff1/Aff0 */
+	if (num_clusters > 1) {
+		fdt_for_each_subnode(cpu_off, blob, cpus_off) {
+			const char *dtype = fdt_getprop(blob, cpu_off, "device_type", NULL);
+			u64 mpidr;
+
+			if (!dtype || strcmp(dtype, "cpu"))
+				continue;
+			if (!qcom_fdt_read_cpu_mpidr(blob, cpu_off, addr_cells, &mpidr) &&
+			    (mpidr & 0xffULL) != 0) {
+				dynamiq = false;
+				break;
+			}
+		}
+	}
+
+restart_scan:
+	cpus_off = fdt_path_offset(blob, "/cpus");
+	if (cpus_off < 0)
+		return;
+
+	fdt_for_each_subnode(cpu_off, blob, cpus_off) {
+		const char *dtype = fdt_getprop(blob, cpu_off, "device_type", NULL);
+		const char *st;
+		u64 mpidr;
+		u32 cluster_idx, core_idx, mask;
+
+		if (!dtype || strcmp(dtype, "cpu"))
+			continue;
+
+		st = fdt_getprop(blob, cpu_off, "status", NULL);
+		if (st && !strcmp(st, "disabled"))
+			continue;
+
+		if (qcom_fdt_read_cpu_mpidr(blob, cpu_off, addr_cells, &mpidr))
+			continue;
+		if (mpidr == boot_mpidr)
+			continue;
+
+		if (dynamiq) {
+			cluster_idx = (mpidr >> 16) & 0xff;
+			core_idx = (mpidr >> 8) & 0xff;
+		} else {
+			cluster_idx = (mpidr >> 8) & 0xff;
+			core_idx = mpidr & 0xff;
+		}
+
+		if (cluster_idx >= num_clusters || core_idx >= 32)
+			continue;
+
+		mask = get_unaligned_le32((const u8 *)info + cluster_off +
+					  cluster_idx * sizeof(u32));
+		if (mask & BIT(core_idx)) {
+			log_info("Disabling fused-off CPU %s (MPIDR %#llx, cluster %u core %u)\n",
+				 fdt_get_name(blob, cpu_off, NULL), mpidr,
+				 cluster_idx, core_idx);
+			if (!fdt_status_disabled(blob, cpu_off))
+				goto restart_scan;
+		}
+	}
+}
+
 int __weak ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unused *bd)
 {
 	struct device_node *uboot_parent_np, *uboot_node_np;
@@ -288,6 +428,8 @@ int __weak ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unus
 	const char *name;
 	const void *prop;
 	int proplen;
+
+	qcom_of_fixup_partial_goods(blob);
 
 	/* Only apply fixup for QCS615, QCS6490, and QCS8300 platforms */
 	if (!of_device_is_compatible(gd->of_root, "qcom,talos-evk", NULL, NULL) &&

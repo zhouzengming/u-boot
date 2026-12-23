@@ -10,11 +10,15 @@
 #define LOG_CATEGORY LOGC_BOARD
 #define pr_fmt(fmt) "QCOM: " fmt
 
+#include <asm-generic/unaligned.h>
 #include <asm/io.h>
 #include <asm/psci.h>
 #include <blk.h>
 #include <command.h>
 #include <dm.h>
+#include <dm/lists.h>
+#include <dm/uclass-internal.h>
+#include <fb_block.h>
 #include <generic-phy.h>
 #include <dm/ofnode.h>
 #include <env.h>
@@ -22,6 +26,8 @@
 #include <fdt_support.h>
 #include <init.h>
 #include <linux/arm-smccc.h>
+#include <linux/bitops.h>
+#include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/psci.h>
@@ -31,6 +37,7 @@
 #include <part.h>
 #include <scsi.h>
 #include <soc/qcom/smem.h>
+#include <soc/qcom/socinfo.h>
 #include <sort.h>
 #include <time.h>
 
@@ -187,6 +194,16 @@ int board_init(void)
 #if CONFIG_IS_ENABLED(BLOCK_CACHE)
 	blkcache_configure(GPT_PTE_BLOCKS, 32);
 #endif
+#if CONFIG_IS_ENABLED(SYSINFO)
+	{
+		struct udevice *sdev = NULL;
+
+		uclass_find_first_device(UCLASS_SYSINFO, &sdev);
+		if (!sdev)
+			device_bind_driver(gd->dm_root, "qcom_sysinfo",
+					   "qcom_sysinfo", &sdev);
+	}
+#endif
 	qcom_board_init();
 	return 0;
 }
@@ -199,20 +216,21 @@ static int get_cmdline_option(const char *cmdline, const char *key, char *out, i
 	const char *p, *p_end;
 	int len;
 
+	if (out_len <= 0)
+		return -EINVAL;
+
+	out[0] = '\0';
 	p = strstr(cmdline, key);
 	if (!p)
 		return -ENOENT;
 
 	p += strlen(key);
-	p_end = strstr(p, " ");
-	if (!p_end)
-		return -ENOENT;
+	p_end = strchr(p, ' ');
+	len = p_end ? (p_end - p) : strlen(p);
+	if (len >= out_len)
+		len = out_len - 1;
 
-	len = p_end - p;
-	if (len > out_len)
-		len = out_len;
-
-	strncpy(out, p, len);
+	memcpy(out, p, len);
 	out[len] = '\0';
 
 	return 0;
@@ -401,6 +419,288 @@ static void qcom_show_boot_context(void)
 
 	log_info("Memory map loaded from %s\n", memmap_source);
 	env_set("memmap_source", memmap_source);
+	env_set("fastboot.memmap-source", memmap_source);
+}
+
+#define QCOM_INACTIVE_SLOT_GUID	"77036cd4-03d5-42bb-8ed1-37e5a88baa34"
+#define QCOM_PART_SLOT_ACTIVE	BIT(2)
+
+static const char *qcom_blk_ifname(enum uclass_id uclass_id)
+{
+	switch (uclass_id) {
+	case UCLASS_SCSI:
+		return "scsi";
+	case UCLASS_MMC:
+		return "mmc";
+	case UCLASS_NVME:
+		return "nvme";
+	default:
+		return NULL;
+	}
+}
+
+static int qcom_find_internal_part(const char *part_name,
+				   struct disk_partition *out_info)
+{
+	struct udevice *dev;
+	bool have_ufs = false;
+
+	uclass_foreach_dev_probe(UCLASS_UFS, dev) {
+		have_ufs = true;
+		break;
+	}
+
+	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
+		struct blk_desc *desc;
+
+		if (device_get_uclass_id(dev) != UCLASS_BLK)
+			continue;
+
+		desc = dev_get_uclass_plat(dev);
+		if (!desc || desc->part_type == PART_TYPE_UNKNOWN)
+			continue;
+
+		if (have_ufs) {
+			if (desc->uclass_id != UCLASS_SCSI)
+				continue;
+		} else if (desc->uclass_id != UCLASS_SCSI &&
+			   desc->uclass_id != UCLASS_MMC) {
+			continue;
+		}
+
+		if (part_get_info_by_name(desc, part_name, out_info) >= 0)
+			return 0;
+	}
+
+	return -ENOENT;
+}
+
+static char qcom_detect_active_slot(void)
+{
+	static const char *const slot_bases[] = { "uefi", "xbl", "tz", "boot" };
+	struct disk_partition info_a, info_b;
+	char name_a[32], name_b[32];
+	int i;
+
+	if (qcom_boot_source == QCOM_BOOT_SOURCE_ANDROID) {
+		const char *cmdline = get_cmdline();
+		char slot_opt[16];
+
+		if (cmdline &&
+		    !get_cmdline_option(cmdline, "androidboot.slot_suffix=",
+					slot_opt, sizeof(slot_opt))) {
+			if (!strcmp(slot_opt, "_b") || !strcmp(slot_opt, "b"))
+				return 'b';
+			if (!strcmp(slot_opt, "_a") || !strcmp(slot_opt, "a"))
+				return 'a';
+		}
+	}
+
+	/* Pass 1: Check Qualcomm GPT slot_status active attribute bit (BIT(2)) */
+	for (i = 0; i < ARRAY_SIZE(slot_bases); i++) {
+		bool found_a, found_b, act_a, act_b;
+
+		snprintf(name_a, sizeof(name_a), "%s_a", slot_bases[i]);
+		snprintf(name_b, sizeof(name_b), "%s_b", slot_bases[i]);
+		found_a = !qcom_find_internal_part(name_a, &info_a);
+		found_b = !qcom_find_internal_part(name_b, &info_b);
+
+		act_a = found_a && (info_a.type_flags & QCOM_PART_SLOT_ACTIVE);
+		act_b = found_b && (info_b.type_flags & QCOM_PART_SLOT_ACTIVE);
+		if (act_b && !act_a)
+			return 'b';
+		if (act_a && !act_b)
+			return 'a';
+	}
+
+	/*
+	 * Pass 2: Check Qualcomm XBL/ABL inactive-slot partition Type GUID
+	 * swap (inactive slot carries 77036CD4-03D5-42BB-8ED1-37E5A88BAA34).
+	 */
+	if (IS_ENABLED(CONFIG_PARTITION_TYPE_GUID)) {
+		for (i = 0; i < ARRAY_SIZE(slot_bases); i++) {
+			bool inact_a, inact_b;
+
+			snprintf(name_a, sizeof(name_a), "%s_a", slot_bases[i]);
+			snprintf(name_b, sizeof(name_b), "%s_b", slot_bases[i]);
+			if (qcom_find_internal_part(name_a, &info_a) ||
+			    qcom_find_internal_part(name_b, &info_b))
+				continue;
+
+			inact_a = !strcasecmp(disk_partition_type_guid(&info_a),
+					      QCOM_INACTIVE_SLOT_GUID);
+			inact_b = !strcasecmp(disk_partition_type_guid(&info_b),
+					      QCOM_INACTIVE_SLOT_GUID);
+			if (inact_a && !inact_b)
+				return 'b';
+			if (inact_b && !inact_a)
+				return 'a';
+		}
+	}
+
+	return 'a';
+}
+
+static void qcom_detect_slot_and_root(void)
+{
+	static const enum uclass_id storage_order[] = {
+		UCLASS_SCSI, UCLASS_MMC, UCLASS_NVME,
+	};
+	char slot = qcom_detect_active_slot();
+	char slot_suffix[4] = { '_', slot, '\0', '\0' };
+	char slot_str[2] = { slot, '\0' };
+	char sys_slotted[16], root_slotted[16];
+	const char *cands[4];
+	int c, u;
+
+	env_set("slot_suffix", slot_suffix);
+	env_set("fastboot.current-slot", slot_str);
+	log_info("Active boot slot: %s\n", slot_suffix);
+
+	if (env_get("root_part"))
+		return;
+
+	snprintf(sys_slotted, sizeof(sys_slotted), "system_%c", slot);
+	snprintf(root_slotted, sizeof(root_slotted), "rootfs_%c", slot);
+	cands[0] = sys_slotted;
+	cands[1] = "system";
+	cands[2] = root_slotted;
+	cands[3] = "rootfs";
+
+	for (u = 0; u < ARRAY_SIZE(storage_order); u++) {
+		const char *ifname = qcom_blk_ifname(storage_order[u]);
+		struct udevice *dev;
+
+		if (!ifname)
+			continue;
+
+		for (c = 0; c < ARRAY_SIZE(cands); c++) {
+			uclass_foreach_dev_probe(UCLASS_BLK, dev) {
+				struct blk_desc *desc;
+				struct disk_partition info;
+				char buf[16];
+				int partnum;
+
+				if (device_get_uclass_id(dev) != UCLASS_BLK)
+					continue;
+				desc = dev_get_uclass_plat(dev);
+				if (!desc || desc->uclass_id != storage_order[u] ||
+				    desc->part_type == PART_TYPE_UNKNOWN)
+					continue;
+
+				partnum = part_get_info_by_name(desc, cands[c], &info);
+				if (partnum <= 0)
+					continue;
+
+				env_set("root_devtype", ifname);
+				snprintf(buf, sizeof(buf), "%d", desc->devnum);
+				env_set("root_devnum", buf);
+				snprintf(buf, sizeof(buf), "%x", partnum);
+				env_set("root_part", buf);
+				log_info("Root partition '%s' detected at %s %d:%x\n",
+					 cands[c], ifname, desc->devnum, partnum);
+				return;
+			}
+		}
+	}
+}
+
+static void qcom_export_socinfo_vars(void)
+{
+	const struct socinfo *info;
+	size_t item_size = 0;
+	u32 fmt, ver;
+	char buf[64];
+	char chip_id[SMEM_SOCINFO_CHIP_ID_LENGTH + 1] = { 0 };
+	char fc_str[8] = { 0 };
+	u32 pcode = SOCINFO_PC_UNKNOWN;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &item_size);
+	if (IS_ERR_OR_NULL(info) ||
+	    item_size < offsetof(struct socinfo, build_id))
+		return;
+
+	fmt = le32_to_cpu(info->fmt);
+	ver = le32_to_cpu(info->ver);
+
+	snprintf(buf, sizeof(buf), "%u", le32_to_cpu(info->id));
+	env_set("fastboot.soc-id", buf);
+
+	snprintf(buf, sizeof(buf), "%u.%u", SOCINFO_MAJOR(ver), SOCINFO_MINOR(ver));
+	env_set("fastboot.soc-rev", buf);
+
+	if (offsetof(struct socinfo, chip_id) + sizeof(info->chip_id) <= item_size) {
+		memcpy(chip_id, info->chip_id, SMEM_SOCINFO_CHIP_ID_LENGTH);
+		chip_id[SMEM_SOCINFO_CHIP_ID_LENGTH] = '\0';
+	}
+	if (offsetof(struct socinfo, pcode) + sizeof(info->pcode) <= item_size) {
+		u32 fc = le32_to_cpu(info->feature_code);
+
+		if (fc >= SOCINFO_FC_AA && fc <= SOCINFO_FC_AH)
+			snprintf(fc_str, sizeof(fc_str), "A%c", 'A' + (fc - SOCINFO_FC_AA));
+		else if (fc >= SOCINFO_FC_Yn(0) && fc <= SOCINFO_FC_INT_MAX)
+			snprintf(fc_str, sizeof(fc_str), "Y%X", fc - SOCINFO_FC_Yn(0));
+		pcode = le32_to_cpu(info->pcode);
+	}
+	if (chip_id[0]) {
+		bool valid_pcode = pcode > SOCINFO_PC_UNKNOWN &&
+				   pcode < SOCINFO_PC_RESERVE;
+
+		if (fc_str[0] && valid_pcode)
+			snprintf(buf, sizeof(buf), "%s-%s-P%u", chip_id, fc_str, pcode);
+		else if (fc_str[0])
+			snprintf(buf, sizeof(buf), "%s-%s", chip_id, fc_str);
+		else if (valid_pcode)
+			snprintf(buf, sizeof(buf), "%s-P%u", chip_id, pcode);
+		else
+			strlcpy(buf, chip_id, sizeof(buf));
+		env_set("fastboot.soc-sku", buf);
+	}
+
+	if (SOCINFO_MAJOR(fmt) == 0 && SOCINFO_MINOR(fmt) >= 14 &&
+	    offsetof(struct socinfo, nmodem_supported) <= item_size) {
+		u32 nclusters = le32_to_cpu(info->num_clusters);
+		u32 cl_off = le32_to_cpu(info->ncluster_array_offset);
+
+		if (nclusters > 0 && nclusters <= 8 &&
+		    cl_off >= offsetof(struct socinfo, nmodem_supported) &&
+		    (size_t)cl_off + (size_t)nclusters * sizeof(u32) <= item_size) {
+			size_t pos = 0;
+			u32 c;
+
+			buf[0] = '\0';
+			for (c = 0; c < nclusters && pos < sizeof(buf) - 12; c++) {
+				u32 mask = get_unaligned_le32((const u8 *)info +
+							      cl_off + c * sizeof(u32));
+
+				pos += snprintf(buf + pos, sizeof(buf) - pos,
+						"%s0x%x", c ? "," : "", mask);
+			}
+			env_set("fastboot.cpu-defective-mask", buf);
+		}
+	}
+}
+
+bool fastboot_block_is_protected(const char *part_name)
+{
+	static const char *const protected_parts[] = {
+		"persist", "factory", "cdt", "ddr",
+		"modemst1", "modemst2", "fsg", "fsc",
+		"secdata", "ssd", "devinfo", "dip",
+		"limits", "limits-cdsp", "spunvm",
+		"connsec", "tzsc", "apdp", "msadp",
+	};
+	int i;
+
+	if (!part_name)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(protected_parts); i++) {
+		if (!strcasecmp(part_name, protected_parts[i]))
+			return true;
+	}
+
+	return false;
 }
 
 void __weak qcom_late_init(void)
@@ -476,6 +776,7 @@ int board_late_init(void)
 	qcom_late_init();
 
 	qcom_show_boot_context();
+	qcom_export_socinfo_vars();
 
 	if (IS_ENABLED(CONFIG_SCSI)) {
 		/* Scan for SCSI devices, this is where UFS storage shows up */
@@ -483,6 +784,8 @@ int board_late_init(void)
 		if (ret)
 			debug("Failed to scan SCSI devices: %d\n", ret);
 	}
+
+	qcom_detect_slot_and_root();
 
 	/* Configure the dfu_string for capsule updates */
 	qcom_configure_capsule_updates();
