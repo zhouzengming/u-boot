@@ -24,17 +24,23 @@
 #include <dm/of.h>
 #include <dm/device.h>
 #include <dm/lists.h>
+#include <env.h>
 #include <event.h>
 #include <fdt_support.h>
 #include <linux/bitops.h>
 #include <linux/err.h>
 #include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/sizes.h>
 #include <linker_lists.h>
 #include <soc/qcom/smem.h>
 #include <soc/qcom/socinfo.h>
 #include <stdlib.h>
+#include <string.h>
 #include <tee/optee.h>
 #include <time.h>
+
+#include "qcom-priv.h"
 
 /**
  * find_ssphy_node() - Find the super-speed PHY node referenced by DWC3
@@ -305,10 +311,205 @@ static int qcom_fdt_read_cpu_mpidr(const void *blob, int cpu_off, int addr_cells
 	return 0;
 }
 
+static bool qcom_phandle_in_list(u32 ph, const u32 *list, int count)
+{
+	int i;
+
+	if (!ph)
+		return false;
+	for (i = 0; i < count; i++) {
+		if (list[i] == ph)
+			return true;
+	}
+	return false;
+}
+
+static bool qcom_name_in_disabled_cpus(const char *tz_name,
+				       char names[][16], int count)
+{
+	int i;
+
+	if (!tz_name)
+		return false;
+	for (i = 0; i < count; i++) {
+		size_t nlen = strlen(names[i]);
+
+		if (nlen && !strncmp(tz_name, names[i], nlen) &&
+		    tz_name[nlen] == '-')
+			return true;
+	}
+	return false;
+}
+
+static void qcom_prune_disabled_cpu_topology(void *blob,
+					     const u32 *dis_ph, int dis_cnt,
+					     char dis_names[][16])
+{
+	int cmap_off, cl_off, core_off, tz_root, tz_off;
+
+	if (dis_cnt <= 0)
+		return;
+
+	/* Remove fused-off cores from /cpus/cpu-map so Linux topology stays clean */
+restart_cpumap:
+	cmap_off = fdt_path_offset(blob, "/cpus/cpu-map");
+	if (cmap_off >= 0) {
+		fdt_for_each_subnode(cl_off, blob, cmap_off) {
+			const char *cl_name = fdt_get_name(blob, cl_off, NULL);
+			bool has_cores = false;
+
+			if (!cl_name || strncmp(cl_name, "cluster", 7))
+				continue;
+
+			fdt_for_each_subnode(core_off, blob, cl_off) {
+				const fdt32_t *cpup;
+				int plen = 0;
+
+				cpup = fdt_getprop(blob, core_off, "cpu", &plen);
+				if (cpup && plen >= (int)sizeof(fdt32_t) &&
+				    qcom_phandle_in_list(fdt32_to_cpu(*cpup),
+							 dis_ph, dis_cnt)) {
+					if (!fdt_del_node(blob, core_off))
+						goto restart_cpumap;
+				} else {
+					has_cores = true;
+				}
+			}
+
+			if (!has_cores && !fdt_del_node(blob, cl_off))
+				goto restart_cpumap;
+		}
+	}
+
+	/* Disable per-core thermal zones dedicated exclusively to fused-off CPUs */
+restart_tz:
+	tz_root = fdt_path_offset(blob, "/thermal-zones");
+	if (tz_root >= 0) {
+		fdt_for_each_subnode(tz_off, blob, tz_root) {
+			const char *tz_name = fdt_get_name(blob, tz_off, NULL);
+			const char *st = fdt_getprop(blob, tz_off, "status", NULL);
+
+			if (st && !strcmp(st, "disabled"))
+				continue;
+			if (qcom_name_in_disabled_cpus(tz_name, dis_names, dis_cnt)) {
+				if (!fdt_status_disabled(blob, tz_off))
+					goto restart_tz;
+			}
+		}
+	}
+}
+
+static bool qcom_node_matches_compat_substr(const void *blob, int node_off,
+					    const char *const *substrs)
+{
+	const char *compat;
+	int clen = 0, pos = 0;
+
+	compat = fdt_getprop(blob, node_off, "compatible", &clen);
+	if (!compat || clen <= 0)
+		return false;
+
+	while (pos < clen) {
+		const char *s = compat + pos;
+		size_t slen = strnlen(s, clen - pos);
+		int k;
+
+		for (k = 0; substrs[k]; k++) {
+			if (strstr(s, substrs[k]))
+				return true;
+		}
+		pos += slen + 1;
+	}
+	return false;
+}
+
+static void qcom_disable_nodes_by_compat_substr(void *blob, const char *part_label,
+						const char *const *substrs)
+{
+	int off;
+
+restart:
+	for (off = fdt_next_node(blob, -1, NULL);
+	     off >= 0;
+	     off = fdt_next_node(blob, off, NULL)) {
+		const char *st;
+
+		if (!qcom_node_matches_compat_substr(blob, off, substrs))
+			continue;
+		st = fdt_getprop(blob, off, "status", NULL);
+		if (st && !strcmp(st, "disabled"))
+			continue;
+		log_info("Disabling fused-off %s DT node '%s'\n",
+			 part_label, fdt_get_name(blob, off, NULL));
+		if (!fdt_status_disabled(blob, off))
+			goto restart;
+	}
+}
+
+static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
+				       size_t item_size)
+{
+	static const char *const gpu_compats[] = { "qcom,adreno", NULL };
+	static const char *const video_compats[] = { "-iris", "-venus", NULL };
+	static const char *const cam_compats[] = { "-camss", "-cci", NULL };
+	static const char *const disp_compats[] = { "-mdss", NULL };
+	static const char *const modem_compats[] = { "-mpss-pas", "-mss-pil", NULL };
+	static const char *const wlan_compats[] = { "pci17cb,110", "-wpss-pas", NULL };
+	static const char *const cdsp_compats[] = { "-cdsp-pas", "-nsp", NULL };
+	static const char *const spss_compats[] = { "-spss", NULL };
+	u32 nparts = le32_to_cpu(info->num_subset_parts);
+	u32 pt_off = le32_to_cpu(info->nsubset_parts_array_offset);
+	u32 p;
+
+	if (!nparts || nparts > 32 ||
+	    pt_off < offsetof(struct socinfo, nmodem_supported) ||
+	    (size_t)pt_off + (size_t)nparts * sizeof(u32) > item_size)
+		return;
+
+	for (p = 1; p < nparts; p++) {
+		u32 defective = get_unaligned_le32((const u8 *)info +
+						   pt_off + p * sizeof(u32));
+
+		if (!defective)
+			continue;
+
+		switch (p) {
+		case SOCINFO_PART_GPU:
+			qcom_disable_nodes_by_compat_substr(blob, "GPU", gpu_compats);
+			break;
+		case SOCINFO_PART_VIDEO:
+			qcom_disable_nodes_by_compat_substr(blob, "VIDEO", video_compats);
+			break;
+		case SOCINFO_PART_CAMERA:
+			qcom_disable_nodes_by_compat_substr(blob, "CAMERA", cam_compats);
+			break;
+		case SOCINFO_PART_DISPLAY:
+			qcom_disable_nodes_by_compat_substr(blob, "DISPLAY", disp_compats);
+			break;
+		case SOCINFO_PART_MODEM:
+			qcom_disable_nodes_by_compat_substr(blob, "MODEM", modem_compats);
+			break;
+		case SOCINFO_PART_WLAN:
+			qcom_disable_nodes_by_compat_substr(blob, "WLAN", wlan_compats);
+			break;
+		case SOCINFO_PART_COMP:
+		case SOCINFO_PART_NPU:
+		case SOCINFO_PART_NSP:
+			qcom_disable_nodes_by_compat_substr(blob, "CDSP/NSP", cdsp_compats);
+			break;
+		case SOCINFO_PART_SPSS:
+			qcom_disable_nodes_by_compat_substr(blob, "SPSS", spss_compats);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
 /*
- * Disable fused-off CPU cores in the target kernel FDT according to Qualcomm
- * SMEM socinfo (SMEM_HW_SW_BUILD_ID v14+) Partial Goods / Defective CPU masks
- * populated by XBL from QFPROM fuses (e.g. 6-core harvested QCS8550/QCS6490 SKUs).
+ * Disable fused-off CPU cores and harvested SoC subsystems in the target kernel
+ * FDT according to Qualcomm SMEM socinfo (SMEM_HW_SW_BUILD_ID v14+) Partial Goods
+ * masks populated by XBL from QFPROM fuses.
  */
 static void qcom_of_fixup_partial_goods(void *blob)
 {
@@ -319,6 +520,9 @@ static void qcom_of_fixup_partial_goods(void *blob)
 	bool dynamiq = true;
 	u64 boot_mpidr = 0;
 	int cpus_off, cpu_off, addr_cells;
+	u32 dis_phandles[32];
+	char dis_names[32][16];
+	int dis_cnt = 0;
 	u32 c;
 
 	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &item_size);
@@ -329,6 +533,8 @@ static void qcom_of_fixup_partial_goods(void *blob)
 	fmt = le32_to_cpu(info->fmt);
 	if (SOCINFO_MAJOR(fmt) != 0 || SOCINFO_MINOR(fmt) < 14)
 		return;
+
+	qcom_of_fixup_subset_parts(blob, info, item_size);
 
 	num_clusters = le32_to_cpu(info->num_clusters);
 	cluster_off = le32_to_cpu(info->ncluster_array_offset);
@@ -412,6 +618,14 @@ restart_scan:
 		mask = get_unaligned_le32((const u8 *)info + cluster_off +
 					  cluster_idx * sizeof(u32));
 		if (mask & BIT(core_idx)) {
+			u32 ph = fdt_get_phandle(blob, cpu_off);
+
+			if (dis_cnt < (int)ARRAY_SIZE(dis_phandles)) {
+				dis_phandles[dis_cnt] = ph;
+				snprintf(dis_names[dis_cnt], sizeof(dis_names[0]),
+					 "cpu%u", core_idx);
+				dis_cnt++;
+			}
 			log_info("Disabling fused-off CPU %s (MPIDR %#llx, cluster %u core %u)\n",
 				 fdt_get_name(blob, cpu_off, NULL), mpidr,
 				 cluster_idx, core_idx);
@@ -419,6 +633,306 @@ restart_scan:
 				goto restart_scan;
 		}
 	}
+
+	qcom_prune_disabled_cpu_topology(blob, dis_phandles, dis_cnt, dis_names);
+}
+
+static bool qcom_fdt_read_reg64(const void *blob, int node_off, int addr_cells,
+				int size_cells, u64 *base, u64 *size)
+{
+	const fdt32_t *reg;
+	int len = 0;
+
+	reg = fdt_getprop(blob, node_off, "reg", &len);
+	if (!reg || len < (addr_cells + size_cells) * (int)sizeof(fdt32_t))
+		return false;
+
+	if (addr_cells == 2)
+		*base = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
+	else if (addr_cells == 1)
+		*base = fdt32_to_cpu(reg[0]);
+	else
+		return false;
+
+	if (size_cells == 2)
+		*size = ((u64)fdt32_to_cpu(reg[addr_cells]) << 32) |
+			fdt32_to_cpu(reg[addr_cells + 1]);
+	else if (size_cells == 1)
+		*size = fdt32_to_cpu(reg[addr_cells]);
+	else
+		return false;
+
+	return *size > 0;
+}
+
+static bool qcom_range_in_usable_dram(u64 base, u64 size)
+{
+	int i;
+
+	if (!size || base + size < base)
+		return false;
+
+	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++) {
+		u64 bstart = gd->dram[i].start;
+		u64 bsize = gd->dram[i].size;
+
+		if (!bsize)
+			continue;
+		if (base >= bstart && (base + size) <= (bstart + bsize))
+			return true;
+	}
+	return false;
+}
+
+static bool qcom_range_overlaps_rsvmem(const void *blob, int rsv_parent,
+				       int skip_off, int ac, int sc,
+				       u64 base, u64 size)
+{
+	int sub;
+
+	fdt_for_each_subnode(sub, blob, rsv_parent) {
+		u64 rbase, rsize;
+
+		if (sub == skip_off)
+			continue;
+		if (!qcom_fdt_read_reg64(blob, sub, ac, sc, &rbase, &rsize))
+			continue;
+		if (base < (rbase + rsize) && rbase < (base + size))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Verify /reserved-memory/ramoops* lies inside a valid SMEM usable DRAM bank.
+ * If a smaller-RAM SKU does not populate the static DT ramoops address, relocate
+ * ramoops to a safe non-overlapping 2 MiB-aligned usable DRAM region or disable it.
+ */
+static void qcom_of_fixup_ramoops(void *blob)
+{
+	int rsv_parent, sub, ac, sc;
+
+	rsv_parent = fdt_path_offset(blob, "/reserved-memory");
+	if (rsv_parent < 0)
+		return;
+
+	ac = fdt_address_cells(blob, rsv_parent);
+	sc = fdt_size_cells(blob, rsv_parent);
+	if ((ac != 1 && ac != 2) || (sc != 1 && sc != 2))
+		return;
+
+	fdt_for_each_subnode(sub, blob, rsv_parent) {
+		const char *compat = fdt_getprop(blob, sub, "compatible", NULL);
+		u64 base = 0, size = 0, new_base = 0;
+		bool relocated = false;
+		int b;
+
+		if (!compat || strcmp(compat, "ramoops"))
+			continue;
+		if (!qcom_fdt_read_reg64(blob, sub, ac, sc, &base, &size))
+			continue;
+		if (qcom_range_in_usable_dram(base, size) &&
+		    !qcom_range_overlaps_rsvmem(blob, rsv_parent, sub, ac, sc, base, size))
+			continue;
+
+		for (b = CONFIG_NR_DRAM_BANKS - 1; b >= 0 && !relocated; b--) {
+			u64 bstart = gd->dram[b].start;
+			u64 bend = bstart + gd->dram[b].size;
+			u64 cand;
+
+			if (!gd->dram[b].size || bend <= bstart + size + SZ_64M)
+				continue;
+			if (ac == 1 && bstart >= (1ULL << 32))
+				continue;
+			if (ac == 1 && bend > (1ULL << 32))
+				bend = 1ULL << 32;
+
+			cand = ALIGN_DOWN(bend - SZ_64M - size, SZ_2M);
+			while (cand >= bstart + SZ_16M) {
+				if (!qcom_range_overlaps_rsvmem(blob, rsv_parent,
+								sub, ac, sc,
+								cand, size)) {
+					new_base = cand;
+					relocated = true;
+					break;
+				}
+				if (cand < bstart + SZ_2M)
+					break;
+				cand -= SZ_2M;
+			}
+		}
+
+		if (relocated) {
+			fdt32_t cells[4];
+			int n = 0;
+
+			if (ac == 2)
+				cells[n++] = cpu_to_fdt32((u32)(new_base >> 32));
+			cells[n++] = cpu_to_fdt32((u32)new_base);
+			if (sc == 2)
+				cells[n++] = cpu_to_fdt32((u32)(size >> 32));
+			cells[n++] = cpu_to_fdt32((u32)size);
+
+			log_warning("Relocating out-of-range ramoops %#llx -> %#llx (size %#llx)\n",
+				    base, new_base, size);
+			fdt_setprop(blob, sub, "reg", cells, n * sizeof(fdt32_t));
+		} else {
+			log_warning("Disabling out-of-range ramoops at %#llx\n", base);
+			fdt_status_disabled(blob, sub);
+		}
+		break;
+	}
+}
+
+static void qcom_of_fixup_factory_and_ddr(void *blob)
+{
+	static const char *const tc956x_compats[] = { "pci1179,0220", NULL };
+	static const char *const wifi_compats[] = {
+		"pci17cb,1107", "pci17cb,1103", NULL,
+	};
+	static const char *const bt_compats[] = {
+		"qcom,wcn7850-bt", "qcom,wcn6855-bt", NULL,
+	};
+	const struct qcom_factory_info *fi = qcom_get_factory_info();
+	struct qcom_ddr_info ddr;
+	int off, chosen;
+
+	if (fi && fi->initialized) {
+		u8 bt_le[6] = {
+			fi->bt_mac[5], fi->bt_mac[4], fi->bt_mac[3],
+			fi->bt_mac[2], fi->bt_mac[1], fi->bt_mac[0],
+		};
+
+		for (off = fdt_next_node(blob, -1, NULL);
+		     off >= 0;
+		     off = fdt_next_node(blob, off, NULL)) {
+			const char *nname = fdt_get_name(blob, off, NULL);
+
+			if (qcom_node_matches_compat_substr(blob, off, tc956x_compats)) {
+				const u8 *mac = (nname && strstr(nname, "@0,1")) ?
+						fi->lan1_mac : fi->lan_mac;
+
+				fdt_setprop(blob, off, "local-mac-address", mac, 6);
+			} else if (qcom_node_matches_compat_substr(blob, off, wifi_compats)) {
+				fdt_setprop(blob, off, "local-mac-address",
+					    fi->wifi_mac, 6);
+			} else if (qcom_node_matches_compat_substr(blob, off, bt_compats)) {
+				fdt_setprop(blob, off, "local-bd-address", bt_le, 6);
+			}
+		}
+	}
+
+	chosen = fdt_find_or_add_subnode(blob, 0, "chosen");
+	if (chosen < 0)
+		return;
+
+	if (fi && fi->board_sn[0])
+		fdt_setprop_string(blob, chosen, "qcom,board-serial", fi->board_sn);
+	if (fi && fi->phone_sn[0])
+		fdt_setprop_string(blob, chosen, "qcom,device-serial", fi->phone_sn);
+
+	if (!qcom_parse_smem_ddr_info(&ddr) && ddr.valid) {
+		if (ddr.type_name)
+			fdt_setprop_string(blob, chosen, "qcom,ddr-type",
+					   ddr.type_name);
+		if (ddr.num_channels)
+			fdt_setprop_u32(blob, chosen, "qcom,ddr-channels",
+					ddr.num_channels);
+		if (ddr.max_freq_khz)
+			fdt_setprop_u32(blob, chosen, "qcom,ddr-max-freq-khz",
+					ddr.max_freq_khz);
+		if (ddr.speed_mts)
+			fdt_setprop_u32(blob, chosen, "qcom,ddr-speed-mts",
+					ddr.speed_mts);
+		if (ddr.total_bytes)
+			fdt_setprop_u64(blob, chosen, "qcom,ddr-total-bytes",
+					ddr.total_bytes);
+		if (ddr.manufacturer_id)
+			fdt_setprop_u32(blob, chosen, "qcom,ddr-manufacturer-id",
+					ddr.manufacturer_id);
+	}
+}
+
+static void qcom_of_fixup_bootargs(void *blob)
+{
+	const struct qcom_factory_info *fi = qcom_get_factory_info();
+	const char *slot_suffix = (fi && fi->slot_suffix[0]) ?
+				  fi->slot_suffix : env_get("slot_suffix");
+	const char *orig;
+	char new_args[1536];
+	size_t w = 0;
+	int chosen, len = 0;
+	const char *p;
+
+	if (!slot_suffix || !slot_suffix[0])
+		slot_suffix = "_a";
+
+	chosen = fdt_path_offset(blob, "/chosen");
+	if (chosen < 0)
+		return;
+
+	orig = fdt_getprop(blob, chosen, "bootargs", &len);
+	if (!orig || len <= 1) {
+		orig = env_get("bootargs");
+		if (!orig || !orig[0])
+			return;
+	}
+
+	new_args[0] = '\0';
+	p = orig;
+	while (*p) {
+		const char *tok_start;
+		size_t tok_len;
+		bool in_quote = false;
+		char tok[256];
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+
+		tok_start = p;
+		while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
+			if (*p == '"')
+				in_quote = !in_quote;
+			p++;
+		}
+		tok_len = (size_t)(p - tok_start);
+		if (tok_len >= sizeof(tok))
+			tok_len = sizeof(tok) - 1;
+		memcpy(tok, tok_start, tok_len);
+		tok[tok_len] = '\0';
+
+		if (!strncmp(tok, "androidboot.slot_suffix=", 24) ||
+		    !strncmp(tok, "systemd.setenv=SLOT_SUFFIX=", 27) ||
+		    !strncmp(tok, "systemd.setenv=\"SLOT_SUFFIX=", 28))
+			continue;
+
+		if (fi && fi->root_partuuid[0] &&
+		    (!strcmp(tok, "root=/dev/sda4") ||
+		     !strcmp(tok, "root=/dev/sda9") ||
+		     !strcmp(tok, "root=PARTLABEL=system") ||
+		     !strcmp(tok, "root=PARTLABEL=rootfs"))) {
+			w += snprintf(new_args + w, sizeof(new_args) - w,
+				      "%sroot=PARTUUID=%s",
+				      w ? " " : "", fi->root_partuuid);
+			continue;
+		}
+
+		if (w + tok_len + 2 < sizeof(new_args)) {
+			if (w)
+				new_args[w++] = ' ';
+			memcpy(new_args + w, tok, tok_len);
+			w += tok_len;
+			new_args[w] = '\0';
+		}
+	}
+
+	snprintf(new_args + w, sizeof(new_args) - w,
+		 "%sandroidboot.slot_suffix=%s systemd.setenv=SLOT_SUFFIX=%s",
+		 w ? " " : "", slot_suffix, slot_suffix);
+	fdt_setprop_string(blob, chosen, "bootargs", new_args);
+	env_set("bootargs", new_args);
 }
 
 int __weak ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unused *bd)
@@ -430,6 +944,9 @@ int __weak ft_board_setup(void __maybe_unused *blob, struct bd_info __maybe_unus
 	int proplen;
 
 	qcom_of_fixup_partial_goods(blob);
+	qcom_of_fixup_ramoops(blob);
+	qcom_of_fixup_factory_and_ddr(blob);
+	qcom_of_fixup_bootargs(blob);
 
 	/* Only apply fixup for QCS615, QCS6490, and QCS8300 platforms */
 	if (!of_device_is_compatible(gd->of_root, "qcom,talos-evk", NULL, NULL) &&

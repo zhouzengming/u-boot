@@ -3,9 +3,42 @@
 #ifndef __QCOM_PRIV_H__
 #define __QCOM_PRIV_H__
 
+#include <linux/types.h>
 #include <stdbool.h>
 
 struct mm_region;
+
+struct qcom_factory_info {
+	bool initialized;
+	bool has_factory_part;
+	char board_sn[64];
+	char phone_sn[64];
+	char slot_suffix[4];
+	char root_partlabel[36];
+	char root_partuuid[40];
+	u8 lan_mac[6];
+	u8 lan1_mac[6];
+	u8 wifi_mac[6];
+	u8 bt_mac[6];
+	bool lan_from_factory;
+	bool wifi_from_factory;
+	bool bt_from_factory;
+};
+
+struct qcom_ddr_info {
+	bool valid;
+	u8 manufacturer_id;
+	u8 device_type;
+	u8 num_channels;
+	u8 hbb;
+	u32 max_freq_khz;
+	u32 speed_mts;
+	u64 total_bytes;
+	const char *type_name;
+};
+
+const struct qcom_factory_info *qcom_get_factory_info(void);
+int qcom_parse_smem_ddr_info(struct qcom_ddr_info *out);
 
 /**
  * enum qcom_boot_source - Track where we got loaded from.

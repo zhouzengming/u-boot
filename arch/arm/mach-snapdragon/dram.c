@@ -252,3 +252,305 @@ int qcom_parse_memory(const void *fdt, bool fdt_is_internal)
 
 	return 0;
 }
+
+#define SMEM_DDR_INFO_ID		603
+#define MAX_DDR_FREQ_NUM_V3		13
+#define MAX_DDR_FREQ_NUM_V5		14
+#define MAX_DDR_CHAN_NUM		8
+#define MAX_DDR_RANK_NUM		2
+#define MAX_DDR_SHUB_ENTRIES		8
+
+enum qcom_smem_ddr_type {
+	QCOM_DDR_TYPE_NODDR = 0,
+	QCOM_DDR_TYPE_LPDDR1 = 1,
+	QCOM_DDR_TYPE_LPDDR2 = 2,
+	QCOM_DDR_TYPE_PCDDR2 = 3,
+	QCOM_DDR_TYPE_PCDDR3 = 4,
+	QCOM_DDR_TYPE_LPDDR3 = 5,
+	QCOM_DDR_TYPE_LPDDR4 = 6,
+	QCOM_DDR_TYPE_LPDDR4X = 7,
+	QCOM_DDR_TYPE_LPDDR5 = 8,
+	QCOM_DDR_TYPE_LPDDR5X = 9,
+};
+
+/* Note: SMEM DDR detail structures use natural LP64 C alignment (not __packed) */
+struct qcom_ddr_part_details {
+	__le16 revision_id1;
+	__le16 revision_id2;
+	__le16 width;
+	__le16 density;
+};
+
+struct qcom_ddr_freq_table {
+	__le32 freq_khz;
+	u8 enabled;
+};
+
+struct qcom_ddr_freq_plan_v3 {
+	struct qcom_ddr_freq_table ddr_freq[MAX_DDR_FREQ_NUM_V3];
+	u8 num_ddr_freqs;
+	phys_addr_t clk_period_address;
+};
+
+struct qcom_ddr_details_v3 {
+	u8 manufacturer_id;
+	u8 device_type;
+	struct qcom_ddr_part_details ddr_params[MAX_DDR_CHAN_NUM];
+	struct qcom_ddr_freq_plan_v3 ddr_freq_tbl;
+	u8 num_channels;
+};
+
+struct qcom_ddr_freq_plan_v3_14 {
+	struct qcom_ddr_freq_table ddr_freq[MAX_DDR_FREQ_NUM_V3 + 1];
+	u8 num_ddr_freqs;
+	phys_addr_t clk_period_address;
+};
+
+struct qcom_ddr_details_v3_14 {
+	u8 manufacturer_id;
+	u8 device_type;
+	struct qcom_ddr_part_details ddr_params[MAX_DDR_CHAN_NUM];
+	struct qcom_ddr_freq_plan_v3_14 ddr_freq_tbl;
+	u8 num_channels;
+};
+
+struct qcom_ddr_details_v4 {
+	u8 manufacturer_id;
+	u8 device_type;
+	struct qcom_ddr_part_details ddr_params[MAX_DDR_CHAN_NUM];
+	struct qcom_ddr_freq_plan_v3 ddr_freq_tbl;
+	u8 num_channels;
+	u8 num_ranks[MAX_DDR_CHAN_NUM];
+	u8 highest_bank_addr_bit[MAX_DDR_CHAN_NUM][MAX_DDR_RANK_NUM];
+};
+
+struct qcom_shub_freq_table {
+	u8 enable;
+	__le32 freq_khz;
+};
+
+struct qcom_shub_freq_plan_entry {
+	u8 num_shub_freqs;
+	struct qcom_shub_freq_table shub_freq[MAX_DDR_SHUB_ENTRIES];
+};
+
+struct qcom_ddr_xbl2quantum_smem_data {
+	phys_addr_t ssr_cookie_addr;
+	__le32 reserved[10];
+};
+
+struct qcom_ddr_freq_plan_v5 {
+	struct qcom_ddr_freq_table ddr_freq[MAX_DDR_FREQ_NUM_V5];
+	u8 num_ddr_freqs;
+	phys_addr_t clk_period_address;
+	__le32 max_nom_ddr_freq;
+};
+
+struct qcom_ddr_region_v5 {
+	__le64 start_address;
+	__le64 size;
+	__le64 mem_controller_address;
+	__le32 granule_size;
+	u8 ddr_rank;
+	u8 segments_start_index;
+	__le64 segments_start_offset;
+};
+
+struct qcom_ddr_regions_v5 {
+	__le32 ddr_region_num;
+	__le64 ddr_rank0_size;
+	__le64 ddr_rank1_size;
+	__le64 ddr_cs0_start_addr;
+	__le64 ddr_cs1_start_addr;
+	__le32 highest_bank_addr_bit;
+};
+
+struct qcom_ddr_details_v5 {
+	u8 manufacturer_id;
+	u8 device_type;
+	struct qcom_ddr_part_details ddr_params[MAX_DDR_CHAN_NUM];
+	struct qcom_ddr_freq_plan_v5 ddr_freq_tbl;
+	u8 num_channels;
+	u8 sct_or_pad;
+	struct qcom_ddr_regions_v5 ddr_regions;
+};
+
+struct qcom_ddr_misc_info_v6 {
+	__le32 dsf_version;
+	__le32 reserved[10];
+};
+
+static const char *qcom_ddr_type_to_str(u8 dtype)
+{
+	switch (dtype) {
+	case QCOM_DDR_TYPE_LPDDR4:
+		return "LPDDR4";
+	case QCOM_DDR_TYPE_LPDDR4X:
+		return "LPDDR4X";
+	case QCOM_DDR_TYPE_LPDDR5:
+		return "LPDDR5";
+	case QCOM_DDR_TYPE_LPDDR5X:
+		return "LPDDR5X";
+	case QCOM_DDR_TYPE_LPDDR3:
+		return "LPDDR3";
+	default:
+		return NULL;
+	}
+}
+
+static u64 qcom_smem_total_physical_sdram(void)
+{
+	struct {
+		u64 start;
+		u64 end;
+	} spans[RAM_NUM_PART_ENTRIES];
+	struct usable_ram_partition_table_header *hdr;
+	u32 ver, num_parts, entry_size, n = 0, i, j;
+	size_t size = 0;
+	void *entry;
+	u64 total = 0;
+
+	hdr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
+			    SMEM_USABLE_RAM_PARTITION_TABLE, &size);
+	if (IS_ERR_OR_NULL(hdr) || size < sizeof(*hdr))
+		return 0;
+
+	ver = hdr->version;
+	num_parts = min_t(u32, hdr->num_partitions, RAM_NUM_PART_ENTRIES);
+	switch (ver) {
+	case 0:
+		entry_size = sizeof(struct ram_partition_entry_v0);
+		entry = ((struct usable_ram_partition_table_v0 *)hdr)->entries;
+		break;
+	case 1:
+		entry_size = sizeof(struct ram_partition_entry_v1);
+		entry = ((struct usable_ram_partition_table_v1 *)hdr)->entries;
+		break;
+	default:
+		entry_size = sizeof(struct ram_partition_entry_v3);
+		entry = ((struct usable_ram_partition_table_v3 *)hdr)->entries;
+		break;
+	}
+
+	for (i = 0; i < num_parts; i++, entry += entry_size) {
+		u64 st = entry_start(ver, entry);
+		u64 raw_len = entry_field(ver, entry, length);
+
+		if (entry_category(ver, entry) != RAM_PARTITION_SDRAM || !raw_len)
+			continue;
+		spans[n].start = st;
+		spans[n].end = st + raw_len;
+		n++;
+	}
+
+	for (i = 0; i < n; i++) {
+		for (j = i + 1; j < n; j++) {
+			if (spans[j].start < spans[i].start) {
+				u64 ts = spans[i].start, te = spans[i].end;
+
+				spans[i].start = spans[j].start;
+				spans[i].end = spans[j].end;
+				spans[j].start = ts;
+				spans[j].end = te;
+			}
+		}
+	}
+
+	if (n > 0) {
+		u64 cur_s = spans[0].start, cur_e = spans[0].end;
+
+		for (i = 1; i < n; i++) {
+			if (spans[i].start <= cur_e) {
+				if (spans[i].end > cur_e)
+					cur_e = spans[i].end;
+			} else {
+				total += cur_e - cur_s;
+				cur_s = spans[i].start;
+				cur_e = spans[i].end;
+			}
+		}
+		total += cur_e - cur_s;
+	}
+
+	return total;
+}
+
+int qcom_parse_smem_ddr_info(struct qcom_ddr_info *out)
+{
+	const struct qcom_ddr_freq_table *ftbl = NULL;
+	u32 max_entries = 0, max_khz = 0, i;
+	size_t actual_size = 0;
+	const void *data;
+	u64 rank_bytes = 0;
+
+	if (!out)
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	qcom_smem_init();
+	out->total_bytes = qcom_smem_total_physical_sdram();
+
+	data = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_DDR_INFO_ID, &actual_size);
+	if (IS_ERR_OR_NULL(data) || actual_size < sizeof(struct qcom_ddr_details_v3))
+		return out->total_bytes ? 0 : -ENODATA;
+
+	if (actual_size == sizeof(struct qcom_ddr_details_v3)) {
+		const struct qcom_ddr_details_v3 *d = data;
+
+		out->manufacturer_id = d->manufacturer_id;
+		out->device_type = d->device_type;
+		out->num_channels = d->num_channels;
+		ftbl = d->ddr_freq_tbl.ddr_freq;
+		max_entries = MAX_DDR_FREQ_NUM_V3;
+	} else if (actual_size == sizeof(struct qcom_ddr_details_v3_14)) {
+		const struct qcom_ddr_details_v3_14 *d = data;
+
+		out->manufacturer_id = d->manufacturer_id;
+		out->device_type = d->device_type;
+		out->num_channels = d->num_channels;
+		ftbl = d->ddr_freq_tbl.ddr_freq;
+		max_entries = MAX_DDR_FREQ_NUM_V3 + 1;
+	} else if (actual_size == sizeof(struct qcom_ddr_details_v4)) {
+		const struct qcom_ddr_details_v4 *d = data;
+
+		out->manufacturer_id = d->manufacturer_id;
+		out->device_type = d->device_type;
+		out->num_channels = d->num_channels;
+		out->hbb = d->highest_bank_addr_bit[0][0];
+		ftbl = d->ddr_freq_tbl.ddr_freq;
+		max_entries = MAX_DDR_FREQ_NUM_V3;
+	} else if (actual_size >= sizeof(struct qcom_ddr_details_v5) +
+				  4 * sizeof(struct qcom_ddr_region_v5)) {
+		const struct qcom_ddr_details_v5 *d = data;
+		u64 r0 = le64_to_cpu(d->ddr_regions.ddr_rank0_size);
+		u64 r1 = le64_to_cpu(d->ddr_regions.ddr_rank1_size);
+
+		out->manufacturer_id = d->manufacturer_id;
+		out->device_type = d->device_type;
+		out->num_channels = d->num_channels;
+		out->hbb = (u8)le32_to_cpu(d->ddr_regions.highest_bank_addr_bit);
+		ftbl = d->ddr_freq_tbl.ddr_freq;
+		max_entries = MAX_DDR_FREQ_NUM_V5;
+		if (r0 + r1 > 0 && r0 + r1 <= 1024 * 1024ULL)
+			rank_bytes = (r0 + r1) << 20;
+	} else {
+		return out->total_bytes ? 0 : -EINVAL;
+	}
+
+	for (i = 0; i < max_entries; i++) {
+		u32 khz = le32_to_cpu(ftbl[i].freq_khz);
+
+		if (khz && ftbl[i].enabled && khz > max_khz)
+			max_khz = khz;
+	}
+
+	if (!out->total_bytes && rank_bytes)
+		out->total_bytes = rank_bytes;
+
+	out->max_freq_khz = max_khz;
+	if (max_khz)
+		out->speed_mts = DIV_ROUND_CLOSEST(max_khz * 2, 1000);
+	out->type_name = qcom_ddr_type_to_str(out->device_type);
+	out->valid = (out->type_name != NULL) || (max_khz > 0) || (out->total_bytes > 0);
+	return 0;
+}

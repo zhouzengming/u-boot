@@ -17,6 +17,8 @@
 #include <u-boot/sha256.h>
 #include <vsprintf.h>
 
+#include "qcom-priv.h"
+
 /* Fixed namespace UUID for deterministic Qualcomm SoC hardware UUIDv5 */
 static const u8 qcom_hw_uuid_ns[16] = {
 	0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
@@ -27,6 +29,8 @@ struct qcom_sysinfo_priv {
 	bool has_uuid;
 	u8 uuid[16];
 	char serial[16];
+	char board_serial[64];
+	char asset_tag[64];
 	char soc_ver[32];
 	char board_ver[32];
 	char sku[64];
@@ -144,6 +148,21 @@ static int qcom_sysinfo_detect(struct udevice *dev)
 			strlcpy(priv->sku, chip_id, sizeof(priv->sku));
 	}
 
+	{
+		const struct qcom_factory_info *fi = qcom_get_factory_info();
+
+		if (fi && fi->board_sn[0])
+			strlcpy(priv->board_serial, fi->board_sn,
+				sizeof(priv->board_serial));
+		else
+			strlcpy(priv->board_serial, priv->serial,
+				sizeof(priv->board_serial));
+
+		if (fi && fi->phone_sn[0])
+			strlcpy(priv->asset_tag, fi->phone_sn,
+				sizeof(priv->asset_tag));
+	}
+
 	return 0;
 }
 
@@ -151,6 +170,7 @@ static int qcom_sysinfo_get_str(struct udevice *dev, int id,
 				size_t size, char *val)
 {
 	struct qcom_sysinfo_priv *priv = dev_get_priv(dev);
+	const struct qcom_factory_info *fi = qcom_get_factory_info();
 	const char *str = NULL;
 
 	switch (id) {
@@ -158,8 +178,19 @@ static int qcom_sysinfo_get_str(struct udevice *dev, int id,
 		str = priv->soc_ver;
 		break;
 	case SYSID_SM_SYSTEM_SERIAL:
+		str = priv->serial[0] ? priv->serial :
+		      ((fi && fi->board_sn[0]) ? fi->board_sn : priv->board_serial);
+		break;
 	case SYSID_SM_BASEBOARD_SERIAL:
-		str = priv->serial;
+	case SYSID_SM_ENCLOSURE_SERIAL:
+		if (fi && fi->board_sn[0])
+			str = fi->board_sn;
+		else
+			str = priv->board_serial[0] ? priv->board_serial : priv->serial;
+		break;
+	case SYSID_SM_BASEBOARD_ASSET_TAG:
+	case SYSID_SM_ENCLOSURE_ASSET_TAG:
+		str = (fi && fi->phone_sn[0]) ? fi->phone_sn : priv->asset_tag;
 		break;
 	case SYSID_SM_SYSTEM_SKU:
 		str = priv->sku;

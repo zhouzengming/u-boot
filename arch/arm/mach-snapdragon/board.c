@@ -24,9 +24,11 @@
 #include <env.h>
 #include <fdtdec.h>
 #include <fdt_support.h>
+#include <fs.h>
 #include <init.h>
 #include <linux/arm-smccc.h>
 #include <linux/bitops.h>
+#include <linux/ctype.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -34,12 +36,16 @@
 #include <linux/sizes.h>
 #include <lmb.h>
 #include <malloc.h>
+#include <mapmem.h>
+#include <memalign.h>
+#include <net-common.h>
 #include <part.h>
 #include <scsi.h>
 #include <soc/qcom/smem.h>
 #include <soc/qcom/socinfo.h>
 #include <sort.h>
 #include <time.h>
+#include <u-boot/sha256.h>
 
 #include "qcom-priv.h"
 #include "qcom_fit_multidtb.h"
@@ -47,6 +53,12 @@
 
 enum qcom_boot_source qcom_boot_source __section(".data") = 0;
 enum qcom_memmap_source qcom_memmap_source __section(".data") = 0;
+static struct qcom_factory_info g_factory_info __section(".data");
+
+const struct qcom_factory_info *qcom_get_factory_info(void)
+{
+	return &g_factory_info;
+}
 
 /* Number of 512-byte blocks needed to hold the full GPT entry array (entries * entry size) */
 #define GPT_PTE_SECTOR_SIZE	512
@@ -553,6 +565,8 @@ static void qcom_detect_slot_and_root(void)
 	const char *cands[4];
 	int c, u;
 
+	strlcpy(g_factory_info.slot_suffix, slot_suffix,
+		sizeof(g_factory_info.slot_suffix));
 	env_set("slot_suffix", slot_suffix);
 	env_set("fastboot.current-slot", slot_str);
 	log_info("Active boot slot: %s\n", slot_suffix);
@@ -597,11 +611,288 @@ static void qcom_detect_slot_and_root(void)
 				env_set("root_devnum", buf);
 				snprintf(buf, sizeof(buf), "%x", partnum);
 				env_set("root_part", buf);
-				log_info("Root partition '%s' detected at %s %d:%x\n",
-					 cands[c], ifname, desc->devnum, partnum);
+				strlcpy(g_factory_info.root_partlabel, cands[c],
+					sizeof(g_factory_info.root_partlabel));
+				env_set("root_partlabel", cands[c]);
+				if (IS_ENABLED(CONFIG_PARTITION_UUIDS) &&
+				    disk_partition_uuid(&info)[0]) {
+					strlcpy(g_factory_info.root_partuuid,
+						disk_partition_uuid(&info),
+						sizeof(g_factory_info.root_partuuid));
+					env_set("root_partuuid",
+						g_factory_info.root_partuuid);
+				}
+				log_info("Root partition '%s' detected at %s %d:%x (PARTUUID=%s)\n",
+					 cands[c], ifname, desc->devnum, partnum,
+					 g_factory_info.root_partuuid[0] ?
+					 g_factory_info.root_partuuid : "n/a");
 				return;
 			}
 		}
+	}
+}
+
+static bool qcom_parse_mac_text(const char *s, u8 out[6])
+{
+	u8 tmp[6];
+	int nibbles = 0, hi = -1;
+
+	if (!s)
+		return false;
+
+	for (; *s && nibbles < 12; s++) {
+		int v;
+
+		if (*s == ':' || *s == '-' || isspace((unsigned char)*s))
+			continue;
+		if (*s >= '0' && *s <= '9')
+			v = *s - '0';
+		else if (*s >= 'a' && *s <= 'f')
+			v = *s - 'a' + 10;
+		else if (*s >= 'A' && *s <= 'F')
+			v = *s - 'A' + 10;
+		else
+			break;
+
+		if (hi < 0) {
+			hi = v;
+		} else {
+			tmp[nibbles / 2] = (u8)((hi << 4) | v);
+			hi = -1;
+		}
+		nibbles++;
+	}
+
+	if (nibbles != 12 || !is_valid_ethaddr(tmp))
+		return false;
+
+	memcpy(out, tmp, 6);
+	return true;
+}
+
+static void qcom_sanitize_ascii_token(const char *src, loff_t len,
+				      char *dst, size_t dst_sz)
+{
+	size_t w = 0;
+	loff_t i;
+	bool non_zero = false;
+
+	dst[0] = '\0';
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)src[i];
+
+		if (c == '\0' || c == '\r' || c == '\n') {
+			if (w > 0)
+				break;
+			continue;
+		}
+		if (isspace(c)) {
+			if (w > 0)
+				break;
+			continue;
+		}
+		if (c < 0x21 || c > 0x7e)
+			return;
+		if (c != '0')
+			non_zero = true;
+		if (w + 1 < dst_sz)
+			dst[w++] = (char)c;
+	}
+
+	if (!non_zero || w < 4) {
+		dst[0] = '\0';
+		return;
+	}
+	dst[w] = '\0';
+}
+
+static void qcom_derive_chip_mac(const char *role, u8 out[6])
+{
+	static const u8 ns[16] = {
+		0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+		0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+	};
+	const struct socinfo *info;
+	size_t item_size = 0;
+	struct {
+		u8 ns[16];
+		__le32 soc_id;
+		__le32 serial_num;
+		char role[8];
+	} __packed seed;
+	u8 digest[SHA256_SUM_LEN];
+
+	memset(&seed, 0, sizeof(seed));
+	memcpy(seed.ns, ns, sizeof(seed.ns));
+	strlcpy(seed.role, role, sizeof(seed.role));
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &item_size);
+	if (!IS_ERR_OR_NULL(info) &&
+	    offsetof(struct socinfo, serial_num) + sizeof(info->serial_num) <= item_size) {
+		seed.soc_id = info->id;
+		seed.serial_num = info->serial_num;
+	}
+
+	sha256_csum_wd((const unsigned char *)&seed, sizeof(seed),
+		       digest, CHUNKSZ_SHA256);
+	memcpy(out, digest, 6);
+	/* IEEE 802 locally-administered unicast address */
+	out[0] = (out[0] & 0xfe) | 0x02;
+}
+
+static int qcom_factory_read_text(struct blk_desc *desc, int partnum,
+				  const char *path, char *buf, size_t buf_sz,
+				  loff_t *actread)
+{
+	int ret;
+
+	if (!buf || buf_sz < 2)
+		return -EINVAL;
+	buf[0] = '\0';
+	*actread = 0;
+
+	/* Note: fs_read() implicitly calls fs_close(), so re-bind per read */
+	ret = fs_set_blk_dev_with_part(desc, partnum);
+	if (ret)
+		return ret;
+
+	ret = fs_read(path, map_to_sysmem(buf), 0, buf_sz - 1, actread);
+	if (ret < 0 || *actread <= 0)
+		return -ENOENT;
+
+	buf[*actread] = '\0';
+	return 0;
+}
+
+static void qcom_load_factory_calibration(void)
+{
+	struct udevice *dev;
+	struct blk_desc *fdesc = NULL;
+	int fpart = -1;
+	bool have_ufs = false;
+	struct qcom_ddr_info ddr;
+	char mac_str[20];
+
+	uclass_foreach_dev_probe(UCLASS_UFS, dev) {
+		have_ufs = true;
+		break;
+	}
+
+	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
+		struct blk_desc *desc;
+		struct disk_partition info;
+		int p;
+
+		if (device_get_uclass_id(dev) != UCLASS_BLK)
+			continue;
+		desc = dev_get_uclass_plat(dev);
+		if (!desc || desc->part_type == PART_TYPE_UNKNOWN)
+			continue;
+		if (have_ufs) {
+			if (desc->uclass_id != UCLASS_SCSI)
+				continue;
+		} else if (desc->uclass_id != UCLASS_SCSI &&
+			   desc->uclass_id != UCLASS_MMC) {
+			continue;
+		}
+
+		p = part_get_info_by_name(desc, "factory", &info);
+		if (p > 0) {
+			fdesc = desc;
+			fpart = p;
+			break;
+		}
+	}
+
+	if (fdesc && fpart > 0 && !fs_set_blk_dev_with_part(fdesc, fpart)) {
+		const size_t raw_sz = 128;
+		ALLOC_CACHE_ALIGN_BUFFER(char, raw, 128);
+		loff_t nread = 0;
+
+		fs_close();
+		g_factory_info.has_factory_part = true;
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/sn.txt",
+					    raw, raw_sz, &nread))
+			qcom_sanitize_ascii_token(raw, nread,
+						  g_factory_info.board_sn,
+						  sizeof(g_factory_info.board_sn));
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/phoneSN.txt",
+					    raw, raw_sz, &nread))
+			qcom_sanitize_ascii_token(raw, nread,
+						  g_factory_info.phone_sn,
+						  sizeof(g_factory_info.phone_sn));
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/lanmac.txt",
+					    raw, raw_sz, &nread) &&
+		    qcom_parse_mac_text(raw, g_factory_info.lan_mac))
+			g_factory_info.lan_from_factory = true;
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/wifimac.txt",
+					    raw, raw_sz, &nread) &&
+		    qcom_parse_mac_text(raw, g_factory_info.wifi_mac))
+			g_factory_info.wifi_from_factory = true;
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/btmac.txt",
+					    raw, raw_sz, &nread) &&
+		    qcom_parse_mac_text(raw, g_factory_info.bt_mac))
+			g_factory_info.bt_from_factory = true;
+	}
+
+	if (!g_factory_info.lan_from_factory)
+		qcom_derive_chip_mac("lan0", g_factory_info.lan_mac);
+	qcom_derive_chip_mac("lan1", g_factory_info.lan1_mac);
+	if (!g_factory_info.wifi_from_factory)
+		qcom_derive_chip_mac("wifi", g_factory_info.wifi_mac);
+	if (!g_factory_info.bt_from_factory)
+		qcom_derive_chip_mac("bt", g_factory_info.bt_mac);
+
+	g_factory_info.initialized = true;
+
+	snprintf(mac_str, sizeof(mac_str), "%pM", g_factory_info.lan_mac);
+	env_set("ethaddr", mac_str);
+	snprintf(mac_str, sizeof(mac_str), "%pM", g_factory_info.lan1_mac);
+	env_set("eth1addr", mac_str);
+	snprintf(mac_str, sizeof(mac_str), "%pM", g_factory_info.wifi_mac);
+	env_set("wifiaddr", mac_str);
+	snprintf(mac_str, sizeof(mac_str), "%pM", g_factory_info.bt_mac);
+	env_set("btaddr", mac_str);
+
+	if (g_factory_info.board_sn[0])
+		env_set("fastboot.board-serial", g_factory_info.board_sn);
+
+	log_info("Identity: SN=%s LAN=%pM(%s) WIFI=%pM(%s) BT=%pM(%s)\n",
+		 g_factory_info.board_sn[0] ? g_factory_info.board_sn : "soc-default",
+		 g_factory_info.lan_mac,
+		 g_factory_info.lan_from_factory ? "factory" : "soc-efuse",
+		 g_factory_info.wifi_mac,
+		 g_factory_info.wifi_from_factory ? "factory" : "soc-efuse",
+		 g_factory_info.bt_mac,
+		 g_factory_info.bt_from_factory ? "factory" : "soc-efuse");
+
+	if (!qcom_parse_smem_ddr_info(&ddr) && ddr.valid) {
+		char num_buf[32];
+
+		if (ddr.type_name)
+			env_set("fastboot.ddr-type", ddr.type_name);
+		if (ddr.num_channels) {
+			snprintf(num_buf, sizeof(num_buf), "%u", ddr.num_channels);
+			env_set("fastboot.ddr-channels", num_buf);
+		}
+		if (ddr.speed_mts) {
+			snprintf(num_buf, sizeof(num_buf), "%u", ddr.speed_mts);
+			env_set("fastboot.ddr-speed-mts", num_buf);
+		}
+		if (ddr.total_bytes) {
+			snprintf(num_buf, sizeof(num_buf), "%llu",
+				 ddr.total_bytes >> 20);
+			env_set("fastboot.ddr-size-mb", num_buf);
+		}
+		log_info("SMEM DDR: %s %uch @ %u MT/s (%llu MiB, mfg=%#x)\n",
+			 ddr.type_name ? ddr.type_name : "SDRAM",
+			 ddr.num_channels, ddr.speed_mts,
+			 ddr.total_bytes >> 20, ddr.manufacturer_id);
 	}
 }
 
@@ -661,6 +952,8 @@ static void qcom_export_socinfo_vars(void)
 	    offsetof(struct socinfo, nmodem_supported) <= item_size) {
 		u32 nclusters = le32_to_cpu(info->num_clusters);
 		u32 cl_off = le32_to_cpu(info->ncluster_array_offset);
+		u32 nparts = le32_to_cpu(info->num_subset_parts);
+		u32 pt_off = le32_to_cpu(info->nsubset_parts_array_offset);
 
 		if (nclusters > 0 && nclusters <= 8 &&
 		    cl_off >= offsetof(struct socinfo, nmodem_supported) &&
@@ -677,6 +970,22 @@ static void qcom_export_socinfo_vars(void)
 						"%s0x%x", c ? "," : "", mask);
 			}
 			env_set("fastboot.cpu-defective-mask", buf);
+		}
+
+		if (nparts > 0 && nparts <= 32 &&
+		    pt_off >= offsetof(struct socinfo, nmodem_supported) &&
+		    (size_t)pt_off + (size_t)nparts * sizeof(u32) <= item_size) {
+			u32 part_mask = 0, p;
+
+			for (p = 0; p < nparts; p++) {
+				u32 val = get_unaligned_le32((const u8 *)info +
+							     pt_off + p * sizeof(u32));
+
+				if (val)
+					part_mask |= BIT(p);
+			}
+			snprintf(buf, sizeof(buf), "0x%x", part_mask);
+			env_set("fastboot.subset-parts-mask", buf);
 		}
 	}
 }
@@ -720,7 +1029,7 @@ void __weak qcom_late_init(void)
 int board_late_init(void)
 {
 	u32 status = 0, fdt_status = 0;
-	phys_addr_t addr;
+	phys_addr_t addr, fdt_addr = 0;
 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
 	int ret;
 
@@ -750,8 +1059,8 @@ int board_late_init(void)
 		status |= env_set_hex("loadaddr", addr);
 	}
 
-	fdt_status |= !lmb_alloc(SZ_2M, &addr) ?
-		env_set_hex("fdt_addr_r", addr) : 1;
+	fdt_status |= !lmb_alloc(SZ_2M, &fdt_addr) ?
+		env_set_hex("fdt_addr_r", fdt_addr) : 1;
 
 	if (IS_ENABLED(CONFIG_OF_LIBFDT_OVERLAY)) {
 		status |= !lmb_alloc(SZ_1M, &addr) ?
@@ -766,7 +1075,7 @@ int board_late_init(void)
 		log_warning("%s: Failed to reserve memory for copying FDT\n",
 			    __func__);
 	else
-		memcpy((void *)addr, (void *)gd->fdt_blob,
+		memcpy((void *)fdt_addr, (void *)gd->fdt_blob,
 		       fdt32_to_cpu(fdt_blob->totalsize));
 
 	/* Initialise SMEM if it wasn't done already and ensure it's memory is mapped */
@@ -786,6 +1095,7 @@ int board_late_init(void)
 	}
 
 	qcom_detect_slot_and_root();
+	qcom_load_factory_calibration();
 
 	/* Configure the dfu_string for capsule updates */
 	qcom_configure_capsule_updates();
