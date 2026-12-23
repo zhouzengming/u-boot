@@ -111,4 +111,12 @@ void fastboot_block_flash_write(const char *part_name, void *download_buffer,
  */
 int fastboot_block_set_target(const char *interface, int device);
 
+/**
+ * fastboot_block_is_protected() - Check if partition holds factory calibration
+ *
+ * @part_name: Resolved GPT partition name
+ * Return: true if flashing/erasing this partition should be blocked by default
+ */
+bool fastboot_block_is_protected(const char *part_name);
+
 #endif // _FB_BLOCK_H_

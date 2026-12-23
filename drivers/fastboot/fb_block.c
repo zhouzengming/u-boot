@@ -5,6 +5,7 @@
 
 #include <blk.h>
 #include <div64.h>
+#include <dm.h>
 #include <env.h>
 #include <fastboot.h>
 #include <fastboot-internal.h>
@@ -33,6 +34,11 @@
 __weak lbaint_t fb_mmc_get_boot_offset(void)
 {
 	return 0;
+}
+
+__weak bool fastboot_block_is_protected(const char *part_name)
+{
+	return false;
 }
 
 struct fb_block_sparse {
@@ -321,12 +327,6 @@ int fastboot_block_get_part_info(const char *part_name,
 		return -EINVAL;
 	}
 
-	*dev_desc = blk_get_dev(interface, device);
-	if (!*dev_desc) {
-		fastboot_fail("no such device", response);
-		return -ENODEV;
-	}
-
 	/* An alias is an explicit, unambiguous statement of intent */
 	aliased_name = fastboot_block_resolve_alias(partition_name);
 	if (aliased_name) {
@@ -334,9 +334,16 @@ int fastboot_block_get_part_info(const char *part_name,
 		literal_partition_name = NULL;
 	}
 
-	ret = part_get_info_by_name(*dev_desc, partition_name, part_info);
+	*dev_desc = blk_get_dev(interface, device);
+	if (!*dev_desc && (strchr(part_name, ':') || block_device_override >= 0)) {
+		fastboot_fail("no such device", response);
+		return -ENODEV;
+	}
 
-	if (literal_partition_name) {
+	ret = *dev_desc ? part_get_info_by_name(*dev_desc, partition_name, part_info) :
+			  -ENODEV;
+
+	if (*dev_desc && literal_partition_name) {
 		literal_ret = part_get_info_by_name(*dev_desc, literal_partition_name,
 						    &literal_info);
 
@@ -348,6 +355,55 @@ int fastboot_block_get_part_info(const char *part_name,
 		if (ret < 0 && literal_ret >= 0) {
 			*part_info = literal_info;
 			ret = literal_ret;
+		}
+	}
+
+	/*
+	 * Multi-LUN storage (e.g. Qualcomm UFS exposing scsi 0..5): when no
+	 * explicit interface/device prefix or runtime override was given and
+	 * the partition was not on the default LUN, search all probed block
+	 * devices on the same interface for a unique partition name match.
+	 */
+	if (ret < 0 && !strchr(part_name, ':') && block_device_override < 0) {
+		struct udevice *bdev;
+		struct blk_desc *matched_desc = NULL;
+		struct disk_partition matched_info;
+		int matched_part = -ENOENT;
+		int matches = 0;
+
+		uclass_foreach_dev_probe(UCLASS_BLK, bdev) {
+			struct blk_desc *cand_desc = dev_get_uclass_plat(bdev);
+			struct disk_partition cand_info;
+			int cand_part;
+
+			if (!cand_desc || cand_desc == *dev_desc ||
+			    cand_desc->part_type == PART_TYPE_UNKNOWN)
+				continue;
+			if (blk_get_dev(interface, cand_desc->devnum) != cand_desc)
+				continue;
+
+			cand_part = part_get_info_by_name(cand_desc, partition_name,
+							  &cand_info);
+			if (cand_part >= 0) {
+				matched_desc = cand_desc;
+				matched_info = cand_info;
+				matched_part = cand_part;
+				matches++;
+			}
+		}
+
+		if (matches > 1) {
+			fastboot_fail("ambiguous partition across LUNs, specify dev:part",
+				      response);
+			return -EINVAL;
+		}
+		if (matches == 1) {
+			*dev_desc = matched_desc;
+			*part_info = matched_info;
+			ret = matched_part;
+		} else if (!*dev_desc) {
+			fastboot_fail("no such device", response);
+			return -ENODEV;
 		}
 	}
 
@@ -415,6 +471,14 @@ void fastboot_block_erase(const char *part_name, char *response)
 
 	if (fastboot_block_get_part_info(part_name, &dev_desc, &part_info, response) < 0)
 		return;
+
+	if (fastboot_block_is_protected((const char *)part_info.name) &&
+	    env_get_yesno("fastboot_allow_protected") != 1) {
+		pr_err("Refusing to erase protected calibration partition '%s'\n",
+		       part_info.name);
+		fastboot_fail("protected calibration partition", response);
+		return;
+	}
 
 	fastboot_block_raw_erase(dev_desc, &part_info, part_name,
 				 fb_mmc_get_boot_offset(), response);
@@ -541,6 +605,14 @@ void fastboot_block_flash_write(const char *part_name, void *download_buffer,
 
 	if (fastboot_block_get_part_info(part_name, &dev_desc, &part_info, response) < 0)
 		return;
+
+	if (fastboot_block_is_protected((const char *)part_info.name) &&
+	    env_get_yesno("fastboot_allow_protected") != 1) {
+		pr_err("Refusing to flash protected calibration partition '%s'\n",
+		       part_info.name);
+		fastboot_fail("protected calibration partition", response);
+		return;
+	}
 
 	if (is_sparse_image(download_buffer)) {
 		fastboot_block_write_sparse_image(dev_desc, &part_info, part_name,

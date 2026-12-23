@@ -76,7 +76,7 @@ static const struct {
 		.dispatch = getvar_has_slot,
 		.list = false
 #endif
-#if IS_ENABLED(CONFIG_FASTBOOT_FLASH_MMC)
+#if IS_ENABLED(CONFIG_FASTBOOT_FLASH_MMC) || IS_ENABLED(CONFIG_FASTBOOT_FLASH_BLOCK)
 	}, {
 		.variable = "partition-type",
 		.dispatch = getvar_partition_type,
@@ -195,8 +195,11 @@ static void getvar_platform(char *var_parameter, char *response)
 
 static void getvar_current_slot(char *var_parameter, char *response)
 {
-	/* A/B not implemented, for now always return "a" */
-	fastboot_okay("a", response);
+	const char *slot = env_get("slot_suffix");
+
+	if (slot && slot[0] == '_')
+		slot++;
+	fastboot_okay((slot && *slot) ? slot : "a", response);
 }
 
 static void __maybe_unused getvar_has_slot(char *part_name, char *response)
@@ -237,8 +240,12 @@ static void __maybe_unused getvar_partition_type(char *part_name, char *response
 	struct blk_desc *dev_desc;
 	struct disk_partition part_info;
 
-	r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
-				       response);
+	if (IS_ENABLED(CONFIG_FASTBOOT_FLASH_BLOCK))
+		r = fastboot_block_get_part_info(part_name, &dev_desc, &part_info,
+						 response);
+	else
+		r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
+					       response);
 	if (r >= 0) {
 		r = fs_set_blk_dev_with_part(dev_desc, r);
 		if (r < 0)
