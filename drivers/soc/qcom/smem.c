@@ -287,8 +287,8 @@ struct qcom_smem {
 /* Pre-allocated storage for SMEM */
 static struct qcom_smem __smem __section(".data") = { 0 };
 
-/* Pointer to the one and only smem handle */
-static struct qcom_smem *smem __section(".data") = NULL;
+/* PIE relocation-safe flag indicating whether __smem is initialized */
+static bool smem_initialized __section(".data") = false;
 
 static void *
 phdr_to_last_uncached_entry(struct smem_partition_header *phdr)
@@ -362,7 +362,7 @@ static void *cached_entry_to_item(struct smem_private_entry *e)
  */
 bool qcom_smem_is_available(void)
 {
-	return !!smem;
+	return smem_initialized;
 }
 EXPORT_SYMBOL_GPL(qcom_smem_is_available);
 
@@ -472,10 +472,11 @@ static int qcom_smem_alloc_global(struct qcom_smem *smem,
  */
 int qcom_smem_alloc(unsigned host, unsigned item, size_t size)
 {
+	struct qcom_smem *smem = &__smem;
 	struct smem_partition *part;
 	int ret;
 
-	if (!smem)
+	if (!smem_initialized)
 		return -EPROBE_DEFER;
 
 	if (item < SMEM_ITEM_LAST_FIXED) {
@@ -640,10 +641,11 @@ invalid_canary:
  */
 void *qcom_smem_get(unsigned host, unsigned item, size_t *size)
 {
+	struct qcom_smem *smem = &__smem;
 	struct smem_partition *part;
 	void *ptr = ERR_PTR(-EPROBE_DEFER);
 
-	if (!smem)
+	if (!smem_initialized)
 		return ptr;
 
 	if (WARN_ON(item >= smem->item_count))
@@ -672,12 +674,13 @@ EXPORT_SYMBOL_GPL(qcom_smem_get);
  */
 int qcom_smem_get_free_space(unsigned host)
 {
+	struct qcom_smem *smem = &__smem;
 	struct smem_partition *part;
 	struct smem_partition_header *phdr;
 	struct smem_header *header;
 	unsigned ret;
 
-	if (!smem)
+	if (!smem_initialized)
 		return -EPROBE_DEFER;
 
 	if (host < SMEM_HOST_COUNT && smem->partitions[host].virt_base) {
@@ -722,10 +725,14 @@ static bool addr_in_range(void __iomem *base, size_t size, void *addr)
  */
 phys_addr_t qcom_smem_virt_to_phys(void *p)
 {
+	struct qcom_smem *smem = &__smem;
 	struct smem_partition *part;
 	struct smem_region *area;
 	u64 offset;
 	u32 i;
+
+	if (!smem_initialized)
+		return 0;
 
 	for (i = 0; i < SMEM_HOST_COUNT; i++) {
 		part = &smem->partitions[i];
@@ -1020,6 +1027,7 @@ int qcom_socinfo_init(void)
 
 int qcom_smem_init(void)
 {
+	struct qcom_smem *smem = &__smem;
 	struct smem_header *header;
 	int num_regions;
 	fdt_size_t reg_size = 0;
@@ -1030,14 +1038,14 @@ int qcom_smem_init(void)
 	int ret;
 	int i;
 
-	if (mmu_status() && smem)
+	if (mmu_status() && smem_initialized)
 		mmu_map_region(smem->regions[0].aux_base, smem->regions[0].size,
 			       false, false);
 
-	if (smem)
+	if (smem_initialized)
 		return 0;
 
-	smem = &__smem;
+	memset(smem, 0, sizeof(*smem));
 
 	num_regions = 1;
 
@@ -1105,5 +1113,6 @@ int qcom_smem_init(void)
 		return ret;
 	}
 
+	smem_initialized = true;
 	return 0;
 }

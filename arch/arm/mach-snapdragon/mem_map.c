@@ -139,6 +139,7 @@ static int fdt_cmp_res(const void *v1, const void *v2)
 static void configure_reserved_memory(void)
 {
 	static struct mem_resource_attrs res[N_RESERVED_REGIONS] = { 0 };
+	u64 map_end = (u64)gd->ram_base + gd->ram_size;
 	int parent, rmem, count, i = 0;
 	phys_addr_t start;
 	size_t size;
@@ -156,6 +157,10 @@ static void configure_reserved_memory(void)
 	/* Collect the reserved memory regions and appropriate attrs */
 	fdt_for_each_subnode(rmem, gd->fdt_blob, parent) {
 		const fdt32_t *ptr;
+
+		if (!fdtdec_get_is_enabled(gd->fdt_blob, rmem))
+			continue;
+
 		attrs = PTE_TYPE_FAULT;
 		/* If the no-map property isn't set then the region is valid */
 		if (!fdt_getprop(gd->fdt_blob, rmem, "no-map", NULL))
@@ -178,11 +183,13 @@ static void configure_reserved_memory(void)
 		if (ptr) {
 			u64 rstart, rend;
 
-			/* Qualcomm devices use #address/size-cells = <2>. Reserved regions
-			 * are within the 32-bit space, so the low cells hold addr/size.
-			 */
+			/* Qualcomm devices use #address/size-cells = <2>. */
 			rstart = ((u64)fdt32_to_cpu(ptr[0]) << 32) | fdt32_to_cpu(ptr[1]);
 			rend = rstart + (((u64)fdt32_to_cpu(ptr[2]) << 32) | fdt32_to_cpu(ptr[3]));
+			if (rstart >= map_end || rend <= rstart)
+				continue;
+			if (rend > map_end)
+				rend = map_end;
 
 			/* The MMU works at page (4K) granularity: mmu_change_region_attr_nobreak()
 			 * cannot map a sub-page region and would spin forever on one.
@@ -198,6 +205,8 @@ static void configure_reserved_memory(void)
 
 	/* Sort the reserved memory regions by address */
 	count = i;
+	if (!count)
+		return;
 	qsort(res, count, sizeof(res[0]), fdt_cmp_res);
 	debug("Mapping %d regions!\n", count);
 

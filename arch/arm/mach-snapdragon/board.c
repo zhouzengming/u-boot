@@ -125,14 +125,15 @@ int board_fdt_blob_setup(void **fdtp)
 		panic("Internal FDT is invalid and no external FDT was provided! (fdt=%#llx)\n",
 		      (phys_addr_t)external_fdt);
 
-	/* When chainloaded from ABL, external_fdt holds the exact Gunyah/TZ-filtered
-	 * HLOS memory banks; otherwise use internal DT / SMEM.
+	/* Prefer internal DT / SMEM RAM partition table (dynamically updated
+	 * per-board by XBL and Gunyah/TZ); fall back to previous-stage external
+	 * FDT only if neither internal DT nor SMEM provides memory banks.
 	 */
-	if (external_valid)
-		ret = qcom_parse_memory(external_fdt, false);
+	if (internal_valid)
+		ret = qcom_parse_memory(internal_fdt, true);
 
-	if (ret < 0 && internal_valid)
-		ret = qcom_parse_memory(internal_fdt, current_el() == 2);
+	if (ret < 0 && external_valid)
+		ret = qcom_parse_memory(external_fdt, false);
 
 	if (ret < 0)
 		panic("No valid memory ranges found!\n");

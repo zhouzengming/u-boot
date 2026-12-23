@@ -8,6 +8,7 @@
 
 #include <asm-generic/unaligned.h>
 #include <dm.h>
+#include <linux/err.h>
 #include <log.h>
 #include <sort.h>
 #include <soc/qcom/smem.h>
@@ -86,7 +87,7 @@ static int qcom_parse_memory_smem(phys_addr_t *ram_end)
 	size_t size;
 	int i, j = 0, ret;
 	struct usable_ram_partition_table_header *header;
-	u32 ver;
+	u32 ver, num_parts;
 	void *entry;
 	u32 entry_size; // Size of each RAM partition entry (version dependent)
 
@@ -97,13 +98,14 @@ static int qcom_parse_memory_smem(phys_addr_t *ram_end)
 	}
 
 	header = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_USABLE_RAM_PARTITION_TABLE, &size);
-	if (!header) {
+	if (IS_ERR_OR_NULL(header)) {
 		debug("Failed to find SMEM partition.\n");
-		return -ENODEV;
+		return header ? PTR_ERR(header) : -ENODEV;
 	}
 
 	ver = header->version;
-	debug("SMEM RAM partition table version %u. %u entries\n", ver, header->num_partitions);
+	num_parts = min_t(u32, header->num_partitions, RAM_NUM_PART_ENTRIES);
+	debug("SMEM RAM partition table version %u. %u entries\n", ver, num_parts);
 
 	switch (ver) {
 	case 0:
@@ -126,7 +128,7 @@ static int qcom_parse_memory_smem(phys_addr_t *ram_end)
 	debug("SMEM RAM partition entry size: %u bytes\n", entry_size);
 
 	/* Check validy of RAM */
-	for (i = 0; i < header->num_partitions && j < CONFIG_NR_DRAM_BANKS; i++, entry += entry_size) {
+	for (i = 0; i < num_parts && j < CONFIG_NR_DRAM_BANKS; i++, entry += entry_size) {
 		debug("Entry %d: [%#010llx - %#010llx]\n", i, entry_start(ver, entry),
 		      (u64)entry_start(ver, entry) + entry_length(ver, entry));
 		debug("          cat: %#04x type: %#04x domain: %#04x\n", entry_category(ver, entry),
@@ -136,8 +138,11 @@ static int qcom_parse_memory_smem(phys_addr_t *ram_end)
 		if (entry_category(ver, entry) != RAM_PARTITION_SDRAM ||
 		    entry_type(ver, entry) != RAM_PARTITION_SYS_MEMORY)
 			continue;
-		if (!entry_length(ver, entry) && !entry_start(ver, entry))
-			break;
+		if (!entry_length(ver, entry)) {
+			if (!entry_start(ver, entry))
+				break;
+			continue;
+		}
 
 		prevbl_ddr_banks[j].start = entry_start(ver, entry);
 		prevbl_ddr_banks[j].size = entry_length(ver, entry);

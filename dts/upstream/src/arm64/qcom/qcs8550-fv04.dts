@@ -24,7 +24,6 @@
 #include "pm8550vs.dtsi"
 #include "pmk8550.dtsi"
 
-/delete-node/ &{/memory@a0000000};
 /delete-node/ &trust_ui_vm_mem;
 /delete-node/ &trust_ui_vm_dump;
 /delete-node/ &trust_ui_vm_qrtr;
@@ -119,21 +118,6 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-	};
-
-	/* Gunyah EL1-safe DDR layout (15.7 GiB across 7 non-carved-out banks);
-	 * used when booting standalone from uefi_a without ABL external_fdt.
-	 * When running natively at EL2, board_fdt_blob_setup() switches to SMEM (full 16 GiB).
-	 */
-	memory@80000000 {
-		device_type = "memory";
-		reg = <0x0 0x80000000 0x0 0x00e00000>,
-		      <0x0 0x811d0000 0x0 0x56e30000>,
-		      <0x0 0xd8140000 0x0 0x00020000>,
-		      <0x0 0xe1bb0000 0x0 0x1e450000>,
-		      <0x8 0x80000000 0x0 0x38400000>,
-		      <0x8 0xc0000000 0x1 0x40000000>,
-		      <0xa 0x00000000 0x2 0x00000000>;
 	};
 
 	vph_pwr: regulator-vph-pwr {
