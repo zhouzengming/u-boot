@@ -341,6 +341,24 @@ static bool qcom_name_in_disabled_cpus(const char *tz_name,
 	return false;
 }
 
+static bool qcom_name_in_disabled_clusters(const char *tz_name,
+					   const u32 *clusters, int count)
+{
+	int i;
+
+	if (!tz_name)
+		return false;
+	for (i = 0; i < count; i++) {
+		char c1[24], c2[24];
+
+		snprintf(c1, sizeof(c1), "cpuss%u-thermal", clusters[i]);
+		snprintf(c2, sizeof(c2), "cpuss-%u-thermal", clusters[i]);
+		if (!strcmp(tz_name, c1) || !strcmp(tz_name, c2))
+			return true;
+	}
+	return false;
+}
+
 static bool qcom_node_matches_compat_substr(const void *blob, int node_off,
 					    const char *const *substrs);
 
@@ -355,6 +373,8 @@ static void qcom_prune_disabled_cpu_topology(void *blob,
 	int node_off, part_off;
 	u32 empty_ppi_ph[16];
 	int empty_ppi_cnt = 0;
+	u32 empty_clusters[16];
+	int empty_cluster_cnt = 0;
 
 	if (dis_cnt <= 0)
 		return;
@@ -430,12 +450,19 @@ restart_ppi:
 						 kept_cnt * sizeof(fdt32_t)))
 					goto restart_ppi;
 			} else {
+				const char *pname = fdt_get_name(blob, part_off, NULL);
 				u32 pph = fdt_get_phandle(blob, part_off);
 
 				if (pph && empty_ppi_cnt < (int)ARRAY_SIZE(empty_ppi_ph))
 					empty_ppi_ph[empty_ppi_cnt++] = pph;
+				if (pname && !strncmp(pname, "interrupt-partition-", 20) &&
+				    pname[20] >= '0' && pname[20] <= '9' &&
+				    empty_cluster_cnt < (int)ARRAY_SIZE(empty_clusters)) {
+					empty_clusters[empty_cluster_cnt++] =
+						(u32)simple_strtoul(pname + 20, NULL, 10);
+				}
 				log_info("Removing empty GICv3 PPI partition '%s'\n",
-					 fdt_get_name(blob, part_off, NULL));
+					 pname);
 				if (!fdt_del_node(blob, part_off))
 					goto restart_ppi;
 			}
@@ -478,7 +505,7 @@ restart_pmu:
 		}
 	}
 
-	/* Disable per-core thermal zones dedicated exclusively to fused-off CPUs */
+	/* Disable per-core and per-cluster thermal zones dedicated to fused-off CPUs */
 restart_tz:
 	tz_root = fdt_path_offset(blob, "/thermal-zones");
 	if (tz_root >= 0) {
@@ -488,7 +515,11 @@ restart_tz:
 
 			if (st && !strcmp(st, "disabled"))
 				continue;
-			if (qcom_name_in_disabled_cpus(tz_name, dis_names, dis_cnt)) {
+			if (qcom_name_in_disabled_cpus(tz_name, dis_names, dis_cnt) ||
+			    qcom_name_in_disabled_clusters(tz_name, empty_clusters,
+							   empty_cluster_cnt)) {
+				log_info("Disabling thermal zone '%s' for fused-off CPU/cluster\n",
+					 tz_name);
 				if (!fdt_status_disabled(blob, tz_off))
 					goto restart_tz;
 			}
@@ -551,7 +582,7 @@ static bool qcom_fdt_node_effective_disabled(const void *blob, int node_off)
 	while (cur >= 0 && guard++ < 16) {
 		const char *st = fdt_getprop(blob, cur, "status", NULL);
 
-		if (st && !strcmp(st, "disabled"))
+		if (st && (!strcmp(st, "disabled") || !strncmp(st, "fail", 4)))
 			return true;
 		if (cur == 0)
 			break;
@@ -621,20 +652,115 @@ restart_snd:
 	}
 }
 
+static void qcom_disable_thermal_zones_by_prefix(void *blob,
+						 const char *part_label,
+						 const char *const *prefixes)
+{
+	int tz_root, tz_off;
+
+restart:
+	tz_root = fdt_path_offset(blob, "/thermal-zones");
+	if (tz_root < 0)
+		return;
+
+	fdt_for_each_subnode(tz_off, blob, tz_root) {
+		const char *tz_name = fdt_get_name(blob, tz_off, NULL);
+		const char *st = fdt_getprop(blob, tz_off, "status", NULL);
+		int k;
+
+		if (!tz_name || (st && !strcmp(st, "disabled")))
+			continue;
+		for (k = 0; prefixes[k]; k++) {
+			if (!strncmp(tz_name, prefixes[k], strlen(prefixes[k]))) {
+				log_info("Disabling fused-off %s thermal zone '%s'\n",
+					 part_label, tz_name);
+				if (!fdt_status_disabled(blob, tz_off))
+					goto restart;
+				break;
+			}
+		}
+	}
+}
+
+/*
+ * Remove thermal-zone cooling-maps subnodes whose cooling-device phandle targets
+ * a disabled CPU or harvested subsystem (e.g. GPU/NPU), preventing dangling
+ * cooling-device errors in Linux thermal_of.
+ */
+static void qcom_prune_disabled_thermal_cooling_maps(void *blob)
+{
+	int tz_root, tz_off, cmaps_off, map_off;
+
+restart_tz:
+	tz_root = fdt_path_offset(blob, "/thermal-zones");
+	if (tz_root < 0)
+		return;
+
+	fdt_for_each_subnode(tz_off, blob, tz_root) {
+		const char *st = fdt_getprop(blob, tz_off, "status", NULL);
+		bool has_maps = false;
+
+		if (st && !strcmp(st, "disabled"))
+			continue;
+		cmaps_off = fdt_subnode_offset(blob, tz_off, "cooling-maps");
+		if (cmaps_off < 0)
+			continue;
+
+		fdt_for_each_subnode(map_off, blob, cmaps_off) {
+			const fdt32_t *cdev;
+			int clen = 0, target_off;
+
+			cdev = fdt_getprop(blob, map_off, "cooling-device", &clen);
+			if (!cdev || clen < (int)sizeof(fdt32_t)) {
+				has_maps = true;
+				continue;
+			}
+
+			target_off = fdt_node_offset_by_phandle(blob,
+								fdt32_to_cpu(cdev[0]));
+			if (target_off < 0 ||
+			    qcom_fdt_node_effective_disabled(blob, target_off)) {
+				log_info("Pruning thermal cooling-map '%s/%s' (cooling-device disabled)\n",
+					 fdt_get_name(blob, tz_off, NULL),
+					 fdt_get_name(blob, map_off, NULL));
+				if (!fdt_del_node(blob, map_off))
+					goto restart_tz;
+			} else {
+				has_maps = true;
+			}
+		}
+
+		if (!has_maps && !fdt_del_node(blob, cmaps_off))
+			goto restart_tz;
+	}
+}
+
 static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 				       size_t item_size)
 {
 	static const char *const gpu_compats[] = {
 		"qcom,adreno", "-gpucc", NULL,
 	};
+	static const char *const gpu_tz_prefixes[] = {
+		"gpuss-", "gpu-", "gpu0", "gpu1", NULL,
+	};
 	static const char *const video_compats[] = {
 		"-iris", "-venus", "-videocc", NULL,
+	};
+	static const char *const video_tz_prefixes[] = {
+		"video-", "video0", "video1", NULL,
 	};
 	static const char *const cam_compats[] = {
 		"-camss", "-camcc", "-cci", "lontium,lt6911", NULL,
 	};
+	static const char *const cam_tz_prefixes[] = {
+		"camera", NULL,
+	};
 	static const char *const disp_compats[] = {
 		"-mdss", "-dispcc", "lontium,lt9611", NULL,
+	};
+	static const char *const disp_tz_prefixes[] = {
+		"mdss", "disp", NULL,
 	};
 	static const char *const audio_compats[] = {
 		"-adsp-pas", "-lpass", "-sndcard", "qcom,wcd938", NULL,
@@ -642,11 +768,20 @@ static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 	static const char *const modem_compats[] = {
 		"-mpss-pas", "-mss-pil", NULL,
 	};
+	static const char *const modem_tz_prefixes[] = {
+		"modem", "mss", NULL,
+	};
 	static const char *const wlan_compats[] = {
 		"pci17cb,110", "-wpss-pas", "qcom,wcn7850", "qcom,wcn6855", NULL,
 	};
+	static const char *const wlan_tz_prefixes[] = {
+		"wlan", "wpss", NULL,
+	};
 	static const char *const cdsp_compats[] = {
 		"-cdsp-pas", "-nsp", NULL,
+	};
+	static const char *const cdsp_tz_prefixes[] = {
+		"cdsp", "nsp", NULL,
 	};
 	static const char *const sensors_compats[] = {
 		"-slpi-pas", NULL,
@@ -689,31 +824,38 @@ static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 		switch (p) {
 		case SOCINFO_PART_GPU:
 			qcom_disable_nodes_by_compat_substr(blob, "GPU", gpu_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "GPU", gpu_tz_prefixes);
 			break;
 		case SOCINFO_PART_VIDEO:
 			qcom_disable_nodes_by_compat_substr(blob, "VIDEO", video_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "VIDEO", video_tz_prefixes);
 			break;
 		case SOCINFO_PART_CAMERA:
 			qcom_disable_nodes_by_compat_substr(blob, "CAMERA", cam_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "CAMERA", cam_tz_prefixes);
 			break;
 		case SOCINFO_PART_DISPLAY:
 		case SOCINFO_PART_DISPLAY1:
 			qcom_disable_nodes_by_compat_substr(blob, "DISPLAY", disp_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "DISPLAY", disp_tz_prefixes);
 			break;
 		case SOCINFO_PART_AUDIO:
 			qcom_disable_nodes_by_compat_substr(blob, "AUDIO", audio_compats);
 			break;
 		case SOCINFO_PART_MODEM:
 			qcom_disable_nodes_by_compat_substr(blob, "MODEM", modem_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "MODEM", modem_tz_prefixes);
 			break;
 		case SOCINFO_PART_WLAN:
 			qcom_disable_nodes_by_compat_substr(blob, "WLAN", wlan_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "WLAN", wlan_tz_prefixes);
 			break;
 		case SOCINFO_PART_COMP:
 		case SOCINFO_PART_NPU:
 		case SOCINFO_PART_COMP1:
 		case SOCINFO_PART_NSP:
 			qcom_disable_nodes_by_compat_substr(blob, "CDSP/NSP", cdsp_compats);
+			qcom_disable_thermal_zones_by_prefix(blob, "CDSP/NSP", cdsp_tz_prefixes);
 			break;
 		case SOCINFO_PART_SENSORS:
 			qcom_disable_nodes_by_compat_substr(blob, "SENSORS", sensors_compats);
@@ -731,6 +873,7 @@ static void qcom_of_fixup_subset_parts(void *blob, const struct socinfo *info,
 
 	if (defect_mask & (BIT(SOCINFO_PART_DISPLAY) | BIT(SOCINFO_PART_DISPLAY1)))
 		qcom_prune_disabled_sound_dai_links(blob);
+	qcom_prune_disabled_thermal_cooling_maps(blob);
 }
 
 /*
@@ -823,7 +966,7 @@ restart_scan:
 			continue;
 
 		st = fdt_getprop(blob, cpu_off, "status", NULL);
-		if (st && !strcmp(st, "disabled"))
+		if (st && (!strcmp(st, "disabled") || !strncmp(st, "fail", 4)))
 			continue;
 
 		if (qcom_fdt_read_cpu_mpidr(blob, cpu_off, addr_cells, &mpidr))
@@ -858,16 +1001,19 @@ restart_scan:
 			}
 			log_info("Disabling fused-off CPU %s (MPIDR %#llx, cluster %u core %u)\n",
 				 cpu_name, mpidr, cluster_idx, core_idx);
-			fdt_setprop_string(blob, cpu_off, "enable-method", "none");
-			cpus_off = fdt_path_offset(blob, "/cpus");
-			cpu_off = (cpus_off >= 0 && cpu_name[0]) ?
-				  fdt_subnode_offset(blob, cpus_off, cpu_name) : -1;
-			if (cpu_off >= 0 && !fdt_status_disabled(blob, cpu_off))
+			/*
+			 * IEEE 1275 / Linux of_get_next_cpu_node() treats status="disabled"
+			 * on /cpus/cpu@* as hotplug-capable and only skips status="fail".
+			 * Mark defective Partial Goods cores "fail" so Linux assigns
+			 * contiguous logical CPU IDs without sparse cpu_possible_mask holes.
+			 */
+			if (!fdt_setprop_string(blob, cpu_off, "status", "fail"))
 				goto restart_scan;
 		}
 	}
 
 	qcom_prune_disabled_cpu_topology(blob, dis_phandles, dis_cnt, dis_names);
+	qcom_prune_disabled_thermal_cooling_maps(blob);
 }
 
 static bool qcom_fdt_read_reg64(const void *blob, int node_off, int addr_cells,
