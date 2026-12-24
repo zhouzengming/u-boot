@@ -1245,9 +1245,9 @@ smbios_write_type16_sum_memory_nodes(ulong *current, int handle,
 	t->mem_err_info_hdl = SMBIOS_MA_ERRINFO_NONE;
 	t->num_of_mem_dev = cnt;
 
-	/* Use extended field */
+	/* Use extended field (SMBIOS 2.7+ Type 16 offset 0x0F is in bytes) */
 	t->max_cap = cpu_to_le32(0x80000000);
-	t->ext_max_cap = cpu_to_le64(size >> 10); /* In KB */
+	t->ext_max_cap = cpu_to_le64(size);
 
 	/* Save the memory array handles */
 	if (!sysinfo_get_data(ctx->dev, SYSID_SM_MEMARRAY_HANDLE, &hdl,
@@ -1308,9 +1308,9 @@ smbios_pop_type16_from_memcontroller_node(ofnode node, struct smbios_type16 *t)
 	 */
 	t->num_of_mem_dev = count;
 
-	/* Use extended field */
+	/* Use extended field (SMBIOS 2.7+ Type 16 offset 0x0F is in bytes) */
 	t->max_cap = cpu_to_le32(0x80000000);
-	t->ext_max_cap = cpu_to_le64(total >> 10); /* In KB */
+	t->ext_max_cap = cpu_to_le64(total);
 }
 
 static void smbios_pop_type16_si(struct smbios_ctx *ctx,
@@ -1399,6 +1399,12 @@ static int smbios_write_type16(ulong *current, int *handle,
 			total += smbios_pop_size_from_memory_node(child);
 		}
 	}
+	if (!total) {
+		total = smbios_get_u64_si(ctx, NULL, SYSID_SM_MEM_SIZE_BYTES,
+					  (u64)gd->ram_size);
+		if (total && !count)
+			count = 1;
+	}
 	/*
 	 * Generate one type16 instance for all 'memory' nodes,
 	 * use idx=0 implicitly
@@ -1446,33 +1452,39 @@ static void smbios_pop_type17_general_si(struct smbios_ctx *ctx,
 	t->mem_err_info_hdl =
 		smbios_get_val_si(ctx, "memory-error-information-handle",
 				  SYSID_NONE, SMBIOS_MD_ERRINFO_NONE);
-	t->total_width = smbios_get_val_si(ctx, "total-width", SYSID_NONE, 0);
-	t->data_width = smbios_get_val_si(ctx, "data-width", SYSID_NONE, 0);
+	t->total_width = smbios_get_val_si(ctx, "total-width",
+					   SYSID_SM_MEM_DATA_WIDTH, 0);
+	t->data_width = smbios_get_val_si(ctx, "data-width",
+					  SYSID_SM_MEM_DATA_WIDTH, 0);
 	t->form_factor = smbios_get_val_si(ctx, "form-factor",
-					   SYSID_NONE, SMBIOS_MD_FF_UNKNOWN);
+					   SYSID_SM_MEM_FORM_FACTOR,
+					   SMBIOS_MD_FF_UNKNOWN);
 	t->dev_set = smbios_get_val_si(ctx, "device-set", SYSID_NONE,
 				       SMBIOS_MD_DEVSET_UNKNOWN);
-	t->dev_locator = smbios_add_prop_si(ctx, "device-locator", SYSID_NONE,
-					    NULL);
-	t->bank_locator = smbios_add_prop_si(ctx, "bank-locator", SYSID_NONE,
-					     NULL);
+	t->dev_locator = smbios_add_prop_si(ctx, "device-locator",
+					    SYSID_SM_MEM_LOCATOR, NULL);
+	t->bank_locator = smbios_add_prop_si(ctx, "bank-locator",
+					     SYSID_SM_MEM_BANK_LOCATOR, NULL);
 	t->mem_type = smbios_get_val_si(ctx, "memory-type",
-					SYSID_NONE, SMBIOS_MD_TYPE_UNKNOWN);
+					SYSID_SM_MEM_TYPE,
+					SMBIOS_MD_TYPE_UNKNOWN);
 	t->type_detail = smbios_get_val_si(ctx, "type-detail",
-					   SYSID_NONE, SMBIOS_MD_TD_UNKNOWN);
-	t->speed = smbios_get_val_si(ctx, "speed", SYSID_NONE,
+					   SYSID_SM_MEM_TYPE_DETAIL,
+					   SMBIOS_MD_TD_UNKNOWN);
+	t->speed = smbios_get_val_si(ctx, "speed",
+				     SYSID_SM_MEM_SPEED_MTS,
 				     SMBIOS_MD_SPEED_UNKNOWN);
-	t->manufacturer = smbios_add_prop_si(ctx, "manufacturer", SYSID_NONE,
-					     NULL);
+	t->manufacturer = smbios_add_prop_si(ctx, "manufacturer",
+					     SYSID_SM_MEM_MANUFACTURER, NULL);
 	t->serial_number = smbios_add_prop_si(ctx, "serial-number", SYSID_NONE,
 					      NULL);
 	t->asset_tag = smbios_add_prop_si(ctx, "asset-tag", SYSID_NONE, NULL);
-	t->part_number = smbios_add_prop_si(ctx, "part-number", SYSID_NONE,
-					    NULL);
+	t->part_number = smbios_add_prop_si(ctx, "part-number",
+					    SYSID_SM_MEM_PART_NUMBER, NULL);
 	t->attributes = smbios_get_val_si(ctx, "attributes", SYSID_NONE,
 					  SMBIOS_MD_ATTR_RANK_UNKNOWN);
 	t->config_mem_speed = smbios_get_val_si(ctx, "configured-memory-speed",
-						SYSID_NONE,
+						SYSID_SM_MEM_SPEED_MTS,
 						SMBIOS_MD_CONFSPEED_UNKNOWN);
 	t->min_voltage = smbios_get_val_si(ctx, "minimum-voltage", SYSID_NONE,
 					   SMBIOS_MD_VOLTAGE_UNKNOWN);
@@ -1482,14 +1494,15 @@ static void smbios_pop_type17_general_si(struct smbios_ctx *ctx,
 					      SYSID_NONE,
 					      SMBIOS_MD_VOLTAGE_UNKNOWN);
 	t->mem_tech = smbios_get_val_si(ctx, "memory-technology",
-					SYSID_NONE, SMBIOS_MD_TECH_UNKNOWN);
+					SYSID_SM_MEM_TECH,
+					SMBIOS_MD_TECH_UNKNOWN);
 	t->mem_op_mode_cap =
 		smbios_get_val_si(ctx, "memory-operating-mode-capability",
 				  SYSID_NONE, SMBIOS_MD_OPMC_UNKNOWN);
 	t->fw_ver = smbios_add_prop_si(ctx, "firmware-version", SYSID_NONE,
 				       NULL);
 	t->module_man_id = smbios_get_val_si(ctx, "module-manufacturer-id",
-					     SYSID_NONE, 0);
+					     SYSID_SM_MEM_MANUFACTURER_ID, 0);
 	t->module_prod_id = smbios_get_val_si(ctx, "module-product-id",
 					      SYSID_NONE, 0);
 	t->mem_subsys_con_man_id =
@@ -1527,20 +1540,24 @@ static void smbios_pop_type17_general_si(struct smbios_ctx *ctx,
 }
 
 static void
-smbios_pop_type17_size_from_memory_node(ofnode node, struct smbios_type17 *t)
+smbios_pop_type17_size_from_memory_node(ofnode node, struct smbios_ctx *ctx,
+					struct smbios_type17 *t)
 {
 	const fdt32_t *reg;
 	int len;
-	u64 sz;
+	u64 sz = 0;
 	u32 size_mb;
 
 	/* Read property 'reg' from the node */
 	reg = ofnode_read_prop(node, "reg", &len);
-	if (!reg || len < sizeof(fdt32_t) * 4 || len % sizeof(fdt32_t))
-		return;
+	if (reg && len >= sizeof(fdt32_t) * 4 && !(len % sizeof(fdt32_t)))
+		sz = ((u64)fdt32_to_cpu(reg[2]) << 32) | fdt32_to_cpu(reg[3]);
 
-	/* Combine hi/lo for size (typically 64-bit) */
-	sz = ((u64)fdt32_to_cpu(reg[2]) << 32) | fdt32_to_cpu(reg[3]);
+	if (!sz)
+		sz = smbios_get_u64_si(ctx, NULL, SYSID_SM_MEM_SIZE_BYTES,
+				       (u64)gd->ram_size);
+	if (!sz)
+		return;
 
 	/* Convert size to MB */
 	size_mb = (u32)(sz >> 20); /* 1 MB = 2^20 */
@@ -1680,7 +1697,7 @@ static int smbios_write_type17_mem(ulong *current, int handle,
 			smbios_get_val_si(ctx, "physical-memory-array-handle",
 					  SYSID_NONE, 0);
 	} else if (type == SMBIOS_MEM_FDT_MEM_NODE) {
-		smbios_pop_type17_size_from_memory_node(ctx->node, t);
+		smbios_pop_type17_size_from_memory_node(ctx->node, ctx, t);
 
 		/* Read the memory array handles */
 		if (!sysinfo_get_data(ctx->dev, SYSID_SM_MEMARRAY_HANDLE, &hdl,
@@ -1828,7 +1845,8 @@ static void smbios_pop_type19_addr_si(struct smbios_ctx *ctx,
 }
 
 static void
-smbios_pop_type19_addr_from_memory_node(ofnode node, struct smbios_type19 *t)
+smbios_pop_type19_addr_from_memory_node(ofnode node, struct smbios_ctx *ctx,
+					struct smbios_type19 *t)
 {
 	const fdt32_t *reg;
 	int len;
@@ -1843,6 +1861,11 @@ smbios_pop_type19_addr_from_memory_node(ofnode node, struct smbios_type19 *t)
 	/* Combine hi/lo for size and address (typically 64-bit) */
 	sz = ((u64)fdt32_to_cpu(reg[2]) << 32) | fdt32_to_cpu(reg[3]);
 	addr = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
+	if (!sz)
+		sz = smbios_get_u64_si(ctx, NULL, SYSID_SM_MEM_SIZE_BYTES,
+				       (u64)gd->ram_size);
+	if (!sz)
+		return;
 
 	t->ext_start_addr = cpu_to_le64(addr);
 	t->ext_end_addr = cpu_to_le64(addr + sz - 1);
@@ -1930,7 +1953,7 @@ static int smbios_write_type19_mem(ulong *current, int handle,
 		t->mem_array_hdl = smbios_get_val_si(ctx, "memory-array-handle",
 						     SYSID_NONE, 0);
 	} else if (type == SMBIOS_MEM_FDT_MEM_NODE) {
-		smbios_pop_type19_addr_from_memory_node(ctx->node, t);
+		smbios_pop_type19_addr_from_memory_node(ctx->node, ctx, t);
 		/* Read the memory array handles */
 		if (!sysinfo_get_data(ctx->dev, SYSID_SM_MEMARRAY_HANDLE, &hdl,
 				      &hdl_size) &&

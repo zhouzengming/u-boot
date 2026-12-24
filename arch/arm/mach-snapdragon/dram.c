@@ -225,20 +225,22 @@ int qcom_parse_memory(const void *fdt, bool fdt_is_internal)
 	phys_addr_t ram_end = 0;
 	int banks;
 
-	qcom_memmap_source = fdt_is_internal ? QCOM_MEMMAP_SOURCE_INTERNAL_FDT
-					     : QCOM_MEMMAP_SOURCE_EXTERNAL_FDT;
-
-	qcom_parse_memory_dt(fdt, &banks, &ram_end);
-
 	/*
-	 * If using an internal FDT but the memory node is empty
-	 * then fall back to SMEM.
+	 * Prefer XBL's authoritative SMEM usable RAM partition table (item 402)
+	 * regardless of whether U-Boot uses an embedded FDT or was chainloaded
+	 * by ABL with an external FDT carrying a static /memory node.
+	 * Fall back to FDT /memory only when SMEM is unavailable.
 	 */
-	if (!prevbl_ddr_banks[0].size && fdt_is_internal) {
-		banks = qcom_parse_memory_smem(&ram_end);
-		if (banks < 0)
-			panic("Couldn't find a valid memory map!\n");
+	banks = qcom_parse_memory_smem(&ram_end);
+	if (banks > 0 && prevbl_ddr_banks[0].size) {
 		qcom_memmap_source = QCOM_MEMMAP_SOURCE_SMEM;
+	} else {
+		qcom_memmap_source = fdt_is_internal ?
+				     QCOM_MEMMAP_SOURCE_INTERNAL_FDT :
+				     QCOM_MEMMAP_SOURCE_EXTERNAL_FDT;
+		qcom_parse_memory_dt(fdt, &banks, &ram_end);
+		if (!prevbl_ddr_banks[0].size && fdt_is_internal)
+			panic("Couldn't find a valid memory map!\n");
 	}
 
 	if (!prevbl_ddr_banks[0].size)

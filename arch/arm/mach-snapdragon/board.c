@@ -19,7 +19,9 @@
 #include <dm/lists.h>
 #include <dm/uclass-internal.h>
 #include <fb_block.h>
+#include <fastboot.h>
 #include <generic-phy.h>
+#include <reboot-mode/reboot-mode.h>
 #include <dm/ofnode.h>
 #include <env.h>
 #include <fdtdec.h>
@@ -713,6 +715,43 @@ static void qcom_sanitize_ascii_token(const char *src, loff_t len,
 	qcom_sanitize_ascii_token_min(src, len, dst, dst_sz, 4);
 }
 
+static void qcom_sanitize_ascii_line(const char *src, loff_t len,
+				     char *dst, size_t dst_sz)
+{
+	size_t w = 0;
+	loff_t i;
+	bool non_zero = false;
+
+	dst[0] = '\0';
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)src[i];
+
+		if (c == '\0' || c == '\r' || c == '\n') {
+			if (w > 0)
+				break;
+			continue;
+		}
+		if (isspace(c)) {
+			if (!w)
+				continue;
+			c = ' ';
+		} else if (c < 0x20 || c > 0x7e) {
+			return;
+		}
+		if (c != '0' && c != ' ')
+			non_zero = true;
+		if (w + 1 < dst_sz)
+			dst[w++] = (char)c;
+	}
+	while (w > 0 && dst[w - 1] == ' ')
+		w--;
+	if (!non_zero || w < 2) {
+		dst[0] = '\0';
+		return;
+	}
+	dst[w] = '\0';
+}
+
 static void qcom_derive_chip_mac(const char *role, u8 out[6])
 {
 	static const u8 ns[16] = {
@@ -845,6 +884,18 @@ static void qcom_load_factory_calibration(void)
 					    raw, raw_sz, &nread) &&
 		    qcom_parse_mac_text(raw, g_factory_info.bt_mac))
 			g_factory_info.bt_from_factory = true;
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/model.txt",
+					    raw, raw_sz, &nread))
+			qcom_sanitize_ascii_line(raw, nread,
+						 g_factory_info.board_model,
+						 sizeof(g_factory_info.board_model));
+
+		if (!qcom_factory_read_text(fdesc, fpart, "/vendor.txt",
+					    raw, raw_sz, &nread))
+			qcom_sanitize_ascii_line(raw, nread,
+						 g_factory_info.board_vendor,
+						 sizeof(g_factory_info.board_vendor));
 
 		if (!qcom_factory_read_text(fdesc, fpart, "/board.txt",
 					    raw, raw_sz, &nread) ||
@@ -1133,7 +1184,26 @@ static void qcom_resolve_board_dtb(void)
 			if (!qcom_rootfs_read_file(cands[i], buf, SZ_1M, &nread) &&
 			    nread > (loff_t)sizeof(struct fdt_header) &&
 			    !fdt_check_header(buf)) {
+				int mlen = 0, clen = 0;
+				const char *mdl = fdt_getprop(buf, 0, "model", &mlen);
+				const char *cmp = fdt_getprop(buf, 0, "compatible", &clen);
+
 				env_set_hex("fdt_addr", fdt_addr_r);
+				if (!g_factory_info.board_model[0] && mdl && mlen > 1)
+					strlcpy(g_factory_info.board_model, mdl,
+						sizeof(g_factory_info.board_model));
+				if (!g_factory_info.board_vendor[0] && cmp && clen > 1) {
+					const char *comma = strchr(cmp, ',');
+
+					if (comma && comma > cmp) {
+						size_t vlen = min_t(size_t,
+								    (size_t)(comma - cmp),
+								    sizeof(g_factory_info.board_vendor) - 1);
+
+						memcpy(g_factory_info.board_vendor, cmp, vlen);
+						g_factory_info.board_vendor[vlen] = '\0';
+					}
+				}
 			}
 		}
 
@@ -1375,14 +1445,128 @@ int board_fix_fdt(void *rw_fdt_blob)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_FASTBOOT)
+int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
+{
+	static const char *const boot_cmds[] = {
+		[FASTBOOT_REBOOT_REASON_BOOTLOADER] = "bootonce-bootloader",
+		[FASTBOOT_REBOOT_REASON_FASTBOOTD] = "boot-fastboot",
+		[FASTBOOT_REBOOT_REASON_RECOVERY] = "boot-recovery",
+	};
+	static const char *const mode_names[] = {
+		[FASTBOOT_REBOOT_REASON_BOOTLOADER] = "bootloader",
+		[FASTBOOT_REBOOT_REASON_FASTBOOTD] = "fastboot",
+		[FASTBOOT_REBOOT_REASON_RECOVERY] = "recovery",
+	};
+	struct udevice *dev;
+	bool wrote_nvmem = false, wrote_bcb = false;
+
+	if (reason >= FASTBOOT_REBOOT_REASONS_COUNT)
+		return -EINVAL;
+
+	if (IS_ENABLED(CONFIG_DM_REBOOT_MODE)) {
+		uclass_foreach_dev_probe(UCLASS_REBOOT_MODE, dev) {
+			struct reboot_mode_ops *ops = reboot_mode_get_ops(dev);
+			const struct reboot_mode_uclass_platdata *plat =
+				dev_get_uclass_plat(dev);
+			u8 i;
+
+			if (!ops || !ops->set || !plat)
+				continue;
+			for (i = 0; i < plat->count; i++) {
+				if (!strcmp(plat->modes[i].mode_name,
+					    mode_names[reason])) {
+					if (!ops->set(dev, plat->modes[i].magic[0]))
+						wrote_nvmem = true;
+					break;
+				}
+			}
+		}
+	}
+
+	uclass_foreach_dev_probe(UCLASS_BLK, dev) {
+		struct blk_desc *desc;
+		struct disk_partition info;
+		ALLOC_CACHE_ALIGN_BUFFER(u8, blk_buf, 4096);
+		int partnum;
+
+		if (device_get_uclass_id(dev) != UCLASS_BLK)
+			continue;
+		desc = dev_get_uclass_plat(dev);
+		if (!desc || desc->part_type == PART_TYPE_UNKNOWN ||
+		    (desc->uclass_id != UCLASS_SCSI &&
+		     desc->uclass_id != UCLASS_MMC))
+			continue;
+
+		partnum = part_get_info_by_name(desc, "misc", &info);
+		if (partnum <= 0 || !info.size || !info.blksz ||
+		    info.blksz > 4096)
+			continue;
+
+		if (blk_dread(desc, info.start, 1, blk_buf) != 1)
+			memset(blk_buf, 0, info.blksz);
+		memset(blk_buf, 0, 32);
+		strlcpy((char *)blk_buf, boot_cmds[reason], 32);
+		if (blk_dwrite(desc, info.start, 1, blk_buf) == 1) {
+			wrote_bcb = true;
+			break;
+		}
+	}
+
+	return (wrote_nvmem || wrote_bcb) ? 0 : -ENOENT;
+}
+#endif
+
+static phys_addr_t qcom_resolve_tcsr_dload_addr(void)
+{
+	const void *fdt = gd->fdt_blob;
+
+	if (fdt && !fdt_check_header(fdt)) {
+		int scm_off = fdt_node_offset_by_compatible(fdt, -1, "qcom,scm");
+
+		if (scm_off >= 0) {
+			int len = 0;
+			const fdt32_t *prop = fdt_getprop(fdt, scm_off,
+							  "qcom,dload-mode", &len);
+
+			if (prop && len >= (int)(2 * sizeof(fdt32_t))) {
+				u32 ph = fdt32_to_cpu(prop[0]);
+				u32 reg_off = fdt32_to_cpu(prop[1]);
+				int tcsr_off = fdt_node_offset_by_phandle(fdt, ph);
+
+				if (tcsr_off >= 0) {
+					fdt_addr_t base = fdtdec_get_addr_size_auto_noparent(
+						fdt, tcsr_off, "reg", 0, NULL, false);
+
+					if (base != FDT_ADDR_T_NONE)
+						return (phys_addr_t)base + reg_off;
+				}
+			}
+		}
+	}
+
+	switch (g_factory_info.soc_id) {
+	case 475:
+	case 497:
+	case 498:
+	case 515:
+		return 0x01fd3000UL;
+	default:
+		return 0x01fd9000UL;
+	}
+}
+
 static int do_qcom_edl(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
 	struct arm_smccc_res res;
+	phys_addr_t dload_addr = qcom_resolve_tcsr_dload_addr();
 
-	printf("Entering Qualcomm 9008 EDL mode...\n");
+	printf("Entering Qualcomm 9008 EDL mode (dload=%#llx)...\n",
+	       (unsigned long long)dload_addr);
 	if (current_el() == 1) {
 		/* QCOM_SCM_SVC_IO (0x05) / IO_WRITE (0x02): TCSR_BOOT_MISC_DETECT = 0x1 */
-		arm_smccc_smc(0x42000502UL, 0x02UL, 0x01fd9000UL, 0x1UL, 0, 0, 0, 0, &res);
+		arm_smccc_smc(0x42000502UL, 0x02UL, (ulong)dload_addr, 0x1UL,
+			      0, 0, 0, 0, &res);
 		dsb();
 	}
 

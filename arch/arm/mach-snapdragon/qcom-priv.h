@@ -18,6 +18,8 @@ struct qcom_factory_info {
 	u32 board_id;
 	u32 board_subtype;
 	char board_variant[32];
+	char board_model[96];
+	char board_vendor[64];
 	char applied_dtb[96];
 	char applied_dtbo[128];
 	char board_sn[64];
