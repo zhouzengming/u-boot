@@ -300,24 +300,45 @@ static u32 qcom_geni_serial_tx_empty(u64 base)
 }
 
 /**
- * qcom_geni_serial_is_cable_connected() - Check UART RX-line BREAK condition.
+ * qcom_geni_serial_check_cable() - Track UART RX-line BREAK condition dynamically.
  * @base:	Pointer to the concerned serial engine.
+ * @connected:	Optional cached connection state to update.
  *
- * A serial cable that is not connected leaves the RX line in a state that
- * the UART hardware reports as a BREAK condition that never ends, i.e.
- * S_GP_IRQ_2 (RX_BREAK_START) gets set without a following S_GP_IRQ_3
- * (RX_BREAK_END). This function checks the secondary sequencer IRQ status
- * for that pattern.
+ * When no external UART adapter is attached (or RX floats low), GENI UART
+ * asserts S_GP_IRQ_2_EN (RX_BREAK_START) without S_GP_IRQ_3_EN (RX_BREAK_END)
+ * and pushes a spurious 0x00 word into RX_FIFO. Drain any break words while
+ * break is active so tstc()/autoboot never aborts on floating-RX noise, and
+ * automatically clear the break latch once RX returns idle-high (e.g. internal
+ * pull-up settles or a UART cable is hot-plugged after boot).
  *
- * Return: false, if no cable is connected, true otherwise.
+ * Return: false while an unterminated RX BREAK is active, true otherwise.
  */
-static bool qcom_geni_serial_is_cable_connected(u64 base)
+static bool qcom_geni_serial_check_cable(phys_addr_t base, bool *connected)
 {
-	u32 s_irq_status = readl(base + SE_GENI_S_IRQ_STATUS);
+	u32 s_irq_status;
 
-	if ((s_irq_status & S_GP_IRQ_2_EN) && !(s_irq_status & S_GP_IRQ_3_EN))
-		return false;
+	if (!CONFIG_IS_ENABLED(MSM_GENI_SERIAL_CABLE_DETECT))
+		return true;
 
+	s_irq_status = readl(base + SE_GENI_S_IRQ_STATUS);
+	if (s_irq_status & S_GP_IRQ_2_EN) {
+		if (!(s_irq_status & S_GP_IRQ_3_EN)) {
+			while (readl(base + SE_GENI_RX_FIFO_STATUS) &
+			       RX_FIFO_WC_MSK)
+				readl(base + SE_GENI_RX_FIFOn);
+			if (connected)
+				*connected = false;
+			return false;
+		}
+
+		while (readl(base + SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK)
+			readl(base + SE_GENI_RX_FIFOn);
+		writel(S_GP_IRQ_2_EN | S_GP_IRQ_3_EN,
+		       base + SE_GENI_S_IRQ_CLEAR);
+	}
+
+	if (connected)
+		*connected = true;
 	return true;
 }
 
@@ -466,8 +487,7 @@ static int msm_serial_putc(struct udevice *dev, const char ch)
 {
 	struct msm_serial_data *priv = dev_get_priv(dev);
 
-	if (CONFIG_IS_ENABLED(MSM_GENI_SERIAL_CABLE_DETECT) &&
-	    !priv->cable_connected)
+	if (!qcom_geni_serial_check_cable(priv->base, &priv->cable_connected))
 		return 0;
 
 	writel(DEF_TX_WM, priv->base + SE_GENI_TX_WATERMARK_REG);
@@ -514,12 +534,16 @@ static int msm_serial_pending(struct udevice *dev, bool input)
 {
 	struct msm_serial_data *priv = dev_get_priv(dev);
 
-	if (input)
+	if (input) {
+		if (!qcom_geni_serial_check_cable(priv->base,
+						  &priv->cable_connected))
+			return 0;
 		return readl(priv->base + SE_GENI_RX_FIFO_STATUS) &
 			   RX_FIFO_WC_MSK;
-	else
+	} else {
 		return readl(priv->base + SE_GENI_TX_FIFO_STATUS) &
 			   TX_FIFO_WC_MSK;
+	}
 
 	return 0;
 }
@@ -652,10 +676,8 @@ static int msm_serial_probe(struct udevice *dev)
 	qcom_geni_serial_start_rx(dev);
 	qcom_geni_serial_start_tx(priv->base);
 
-	if (CONFIG_IS_ENABLED(MSM_GENI_SERIAL_CABLE_DETECT))
-		priv->cable_connected = qcom_geni_serial_is_cable_connected(priv->base);
-	else
-		priv->cable_connected = true;
+	udelay(50);
+	qcom_geni_serial_check_cable(priv->base, &priv->cable_connected);
 
 	return 0;
 }
@@ -718,16 +740,14 @@ static inline void _debug_uart_init(void)
 	geni_serial_baud(base, CLK_DIV, CONFIG_BAUDRATE);
 	qcom_geni_serial_start_tx(base);
 
-	if (CONFIG_IS_ENABLED(MSM_GENI_SERIAL_CABLE_DETECT))
-		debug_uart_cable_connected = qcom_geni_serial_is_cable_connected(base);
+	qcom_geni_serial_check_cable(base, &debug_uart_cable_connected);
 }
 
 static inline void _debug_uart_putc(int ch)
 {
 	phys_addr_t base = CONFIG_VAL(DEBUG_UART_BASE);
 
-	if (CONFIG_IS_ENABLED(MSM_GENI_SERIAL_CABLE_DETECT) &&
-	    !debug_uart_cable_connected)
+	if (!qcom_geni_serial_check_cable(base, &debug_uart_cable_connected))
 		return;
 
 	writel(DEF_TX_WM, base + SE_GENI_TX_WATERMARK_REG);

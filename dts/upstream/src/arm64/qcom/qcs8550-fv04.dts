@@ -394,6 +394,11 @@
 	status = "okay";
 };
 
+&qup_uart7_default {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
 &sdhc_2 {
 	cd-gpios = <&pm8550_gpios 12 GPIO_ACTIVE_HIGH>;
 	pinctrl-0 = <&sdc2_default>, <&sdc2_card_det_n>;
