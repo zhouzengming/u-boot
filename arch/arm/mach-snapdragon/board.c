@@ -1342,30 +1342,58 @@ void __weak qcom_late_init(void)
 #define lmb_alloc(size, addr) lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
 
 /* Stolen from arch/arm/mach-apple/board.c */
+static phys_addr_t qcom_resolve_tcsr_dload_addr(void);
+static void qcom_clear_dload_cookie(void);
+
+static int qcom_alloc_scratch_env(const char *name, phys_size_t size,
+				  phys_addr_t *out_addr,
+				  struct lmb_region *scratch, int *n_scratch)
+{
+	phys_addr_t addr = 0;
+
+	if (lmb_alloc(size, &addr))
+		return 1;
+
+	scratch[*n_scratch].base = addr;
+	scratch[*n_scratch].size = size;
+	(*n_scratch)++;
+	if (out_addr)
+		*out_addr = addr;
+
+	return env_set_hex(name, addr) ? 1 : 0;
+}
+
 int board_late_init(void)
 {
 	u32 status = 0, fdt_status = 0;
-	phys_addr_t addr, fdt_addr = 0;
+	phys_addr_t addr = 0, fdt_addr = 0;
 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
-	int ret;
+	struct lmb_region scratch[8];
+	int n_scratch = 0, i, ret;
 
-	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
-	status |= !lmb_alloc(SZ_128M, &addr) ?
-		env_set_hex("loadaddr", addr) : 1;
+	/*
+	 * Use LMB temporarily to pick non-overlapping 2 MiB-aligned scratch
+	 * buffer addresses (avoiding DT reserved-memory carveouts and U-Boot),
+	 * then release them from global LMB so bootm / fastboot boot / booti
+	 * can reserve images->os.load at $kernel_addr_r or $fastboot_addr_r.
+	 */
+	status |= qcom_alloc_scratch_env("loadaddr", SZ_128M, &addr,
+					 scratch, &n_scratch);
 	status |= env_set_hex("kernel_addr_r", addr);
-	status |= !lmb_alloc(SZ_128M, &addr) ?
-		env_set_hex("ramdisk_addr_r", addr) : 1;
-	status |= !lmb_alloc(KERNEL_COMP_SIZE, &addr) ?
-		env_set_hex("kernel_comp_addr_r", addr) : 1;
+	status |= qcom_alloc_scratch_env("ramdisk_addr_r", SZ_128M, NULL,
+					 scratch, &n_scratch);
+	status |= qcom_alloc_scratch_env("kernel_comp_addr_r", KERNEL_COMP_SIZE,
+					 NULL, scratch, &n_scratch);
 	status |= env_set_hex("kernel_comp_size", KERNEL_COMP_SIZE);
-	status |= !lmb_alloc(SZ_4M, &addr) ?
-		env_set_hex("scriptaddr", addr) : 1;
-	status |= !lmb_alloc(SZ_4M, &addr) ?
-		env_set_hex("pxefile_addr_r", addr) : 1;
+	status |= qcom_alloc_scratch_env("scriptaddr", SZ_4M, NULL,
+					 scratch, &n_scratch);
+	status |= qcom_alloc_scratch_env("pxefile_addr_r", SZ_4M, NULL,
+					 scratch, &n_scratch);
 
 	if (IS_ENABLED(CONFIG_FASTBOOT)) {
-		status |= !lmb_alloc(FASTBOOT_BUF_SIZE, &addr) ?
-			env_set_hex("fastboot_addr_r", addr) : 1;
+		status |= qcom_alloc_scratch_env("fastboot_addr_r",
+						 FASTBOOT_BUF_SIZE, &addr,
+						 scratch, &n_scratch);
 		/*
 		 * Override loadaddr for memory rich soc since ${loadaddr} and
 		 * ${kernel_addr_r} need to be different for the Android boot image
@@ -1375,13 +1403,16 @@ int board_late_init(void)
 		status |= env_set_hex("loadaddr", addr);
 	}
 
-	fdt_status |= !lmb_alloc(SZ_2M, &fdt_addr) ?
-		env_set_hex("fdt_addr_r", fdt_addr) : 1;
+	fdt_status |= qcom_alloc_scratch_env("fdt_addr_r", SZ_2M, &fdt_addr,
+					     scratch, &n_scratch);
 
 	if (IS_ENABLED(CONFIG_OF_LIBFDT_OVERLAY)) {
-		status |= !lmb_alloc(SZ_1M, &addr) ?
-			env_set_hex("fdtoverlay_addr_r", addr) : 1;
+		status |= qcom_alloc_scratch_env("fdtoverlay_addr_r", SZ_1M,
+						 NULL, scratch, &n_scratch);
 	}
+
+	for (i = 0; i < n_scratch; i++)
+		lmb_free(scratch[i].base, scratch[i].size, LMB_NONE);
 
 	if (status || fdt_status)
 		log_warning("%s: Failed to set run time variables\n", __func__);
@@ -1402,6 +1433,7 @@ int board_late_init(void)
 
 	qcom_show_boot_context();
 	qcom_export_socinfo_vars();
+	qcom_clear_dload_cookie();
 
 	if (IS_ENABLED(CONFIG_SCSI)) {
 		/* Scan for SCSI devices, this is where UFS storage shows up */
@@ -1553,6 +1585,34 @@ static phys_addr_t qcom_resolve_tcsr_dload_addr(void)
 		return 0x01fd3000UL;
 	default:
 		return 0x01fd9000UL;
+	}
+}
+
+/*
+ * Clear TCSR_BOOT_MISC_DETECT CrashDump bits (GENMASK(5, 4)) that XBL sets on
+ * boot so any pre-OS or early-kernel panic/watchdog reset performs a clean warm
+ * reboot (preserving ramoops) instead of trapping headless boards in USB 900E.
+ */
+static void qcom_clear_dload_cookie(void)
+{
+	struct arm_smccc_res res;
+	phys_addr_t dload_addr;
+
+	if (current_el() != 1)
+		return;
+
+	dload_addr = qcom_resolve_tcsr_dload_addr();
+	/* QCOM_SCM_SVC_IO (0x05) / IO_READ (0x01) */
+	arm_smccc_smc(0x42000501UL, 0x01UL, (ulong)dload_addr,
+		      0, 0, 0, 0, 0, &res);
+	if (!res.a0 && (res.a1 & 0x30UL)) {
+		ulong cleared = res.a1 & ~0x30UL;
+
+		arm_smccc_smc(0x42000502UL, 0x02UL, (ulong)dload_addr, cleared,
+			      0, 0, 0, 0, &res);
+		dsb();
+		debug("Cleared TCSR dload cookie at %#llx (%#lx -> %#lx)\n",
+		      (unsigned long long)dload_addr, res.a1, cleared);
 	}
 }
 
