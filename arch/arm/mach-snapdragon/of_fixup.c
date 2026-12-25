@@ -411,6 +411,48 @@ restart_cpumap:
 	}
 
 	/*
+	 * Compact remaining /cpus/cpu-map cluster* and core* node names to
+	 * contiguous 0-indexed sequences (cluster0..N, core0..M). Linux's
+	 * parse_cluster() iterates core0, core1, ... and breaks at the first
+	 * gap, which would otherwise leave higher logical CPUs with capacity 0
+	 * on harvested Partial Goods SKUs (e.g. 6-core QCS8550).
+	 */
+restart_renumber_cpumap:
+	cmap_off = fdt_path_offset(blob, "/cpus/cpu-map");
+	if (cmap_off >= 0) {
+		int cl_idx = 0;
+
+		fdt_for_each_subnode(cl_off, blob, cmap_off) {
+			const char *cl_name = fdt_get_name(blob, cl_off, NULL);
+			char exp_cl[20];
+			int core_idx = 0;
+
+			if (!cl_name || strncmp(cl_name, "cluster", 7))
+				continue;
+
+			snprintf(exp_cl, sizeof(exp_cl), "cluster%d", cl_idx++);
+			if (strcmp(cl_name, exp_cl)) {
+				if (!fdt_set_name(blob, cl_off, exp_cl))
+					goto restart_renumber_cpumap;
+			}
+
+			fdt_for_each_subnode(core_off, blob, cl_off) {
+				const char *core_name = fdt_get_name(blob, core_off, NULL);
+				char exp_core[20];
+
+				if (!core_name || strncmp(core_name, "core", 4))
+					continue;
+
+				snprintf(exp_core, sizeof(exp_core), "core%d", core_idx++);
+				if (strcmp(core_name, exp_core)) {
+					if (!fdt_set_name(blob, core_off, exp_core))
+						goto restart_renumber_cpumap;
+				}
+			}
+		}
+	}
+
+	/*
 	 * Prune disabled CPU phandles from GICv3 ppi-partitions/interrupt-partition-*
 	 * affinity arrays so Linux gic_populate_ppi_partitions() never triggers
 	 * WARN_ON(cpu < 0) or WARN_ON(n <= 0) on harvested 6-core/4-core chips.

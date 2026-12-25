@@ -263,8 +263,8 @@ int boot_relocate_fdt(char **of_flat_tree, ulong *of_size)
 			start = gd->dram[bank].start;
 			size = gd->dram[bank].size;
 
-			/* DRAM bank addresses are too low, skip it. */
-			if (start + size < low)
+			/* Skip empty banks and banks outside [low, low + mapsize). */
+			if (!size || start + size <= low || start >= low + mapsize)
 				continue;
 
 			/*
