@@ -1,4 +1,4 @@
-# Shared base configuration for FAIOT / AidLux FV01 (QCS6490) and FV04 (QCS8550)
+# Shared base configuration for FAIOT / AidLux FV01 (QCS6490) and FV04 / RhinoPi-X1 (QCS8550)
 #include "qcom_defconfig"
 
 CONFIG_CMD_SYSBOOT=y

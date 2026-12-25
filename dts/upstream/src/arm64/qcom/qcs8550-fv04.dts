@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * FAIOT / AidLux FV04 (A8550PF1 / A8550BF1, QCS8550 KalamaP) U-Boot Device Tree.
+ * FAIOT / AidLux FV04 & RhinoPi-X1 (A8550PF1 / A8550BF1 / RhinoPi-X1, QCS8550 KalamaP) U-Boot Device Tree.
  * Supports both ABL Android Boot v2 chainloading and native uefi_a MBN v7 boot:
  *  - UART7 (0x00a9c000, qupv3_id_0 SE7) debug console on 40-pin header
  *  - UFS (1d84000) + SDHC2 MicroSD boot storage
