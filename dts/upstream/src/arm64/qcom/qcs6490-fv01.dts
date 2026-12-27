@@ -536,6 +536,11 @@
 	status = "okay";
 };
 
+&qup_uart5_rx {
+	drive-strength = <2>;
+	bias-pull-up;
+};
+
 &ufs_mem_hc {
 	reset-gpios = <&tlmm 175 GPIO_ACTIVE_LOW>;
 	vcc-supply = <&vreg_l7b_2p952>;
